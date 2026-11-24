@@ -98,3 +98,8 @@ Multipart field names:
 - `previousClassResult`
 
 Student schema stores `studentImage` metadata and `previousClassResult`
+
+
+## Examination center code uniqueness migration
+
+Center codes are now unique per exam type (MB and HS100 may use the same code). After deploying this update, run `npm run migrate:examination-center-index` once from the backend directory to replace the legacy globally-unique center-code index with the compound `{ examinationCenterCode, examType }` unique index.

@@ -16,5 +16,5 @@ const schema = new Schema({
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 
-schema.index({ examinationCenterCode: 1 }, { unique: true });
+schema.index({ examinationCenterCode: 1, examType: 1 }, { unique: true, name: "center_code_exam_type_unique" });
 export const ExaminationCenter = db.models.ExaminationCenter || db.model("ExaminationCenter", schema, "examinationcenters");

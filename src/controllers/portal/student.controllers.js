@@ -492,7 +492,7 @@ const createStudentUpdateLog = async ({ student, before, updatedBy, source }) =>
 };
 
 const buildAllRegistrationFilter = (req) => {
-  const examType = getExam(req.query.examType).code;
+  const examType = getExam(req.params.examType || req.query.examType).code;
   const filter = {
     isActive: true,
     examinationLevel: 1,
@@ -540,7 +540,7 @@ export const allRegistrationsDashboard = asyncHandler(async (req, res) => {
       .populate("blockDistrictId", "blockName")
       .populate("schoolDistrictId", "schoolName")
       .populate("isRegisteredBy", "name contact")
-      .sort({ createdAt: -1 })
+      .sort({ _id: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
@@ -552,6 +552,77 @@ export const allRegistrationsDashboard = asyncHandler(async (req, res) => {
     students,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   }, "All Level 1 registrations fetched successfully"));
+});
+
+export const exportAdminStudentsDataExcel = asyncHandler(async (req, res) => {
+  const { examType, classOfStudent, districtId, blockId, schoolId } = req.body || {};
+  const normalizedExam = String(examType || "").trim().toUpperCase();
+  if (!["MB", "HS100"].includes(normalizedExam)) {
+    throw new ApiError(400, "Please select a valid Exam Type (MB or HS100).");
+  }
+
+  const filter = { isActive: true, examinationLevel: 1, examType: normalizedExam };
+  if (classOfStudent !== undefined && classOfStudent !== "") {
+    const parsedClass = Number(classOfStudent);
+    if (![8, 10].includes(parsedClass)) throw new ApiError(400, "Class must be 8 or 10.");
+    filter.classOfStudent = parsedClass;
+  }
+
+  for (const [value, field, label] of [
+    [districtId, "districtId", "district"],
+    [blockId, "blockDistrictId", "block"],
+    [schoolId, "schoolDistrictId", "school"],
+  ]) {
+    if (value) {
+      if (!mongoose.Types.ObjectId.isValid(value)) throw new ApiError(400, `Invalid ${label} selected.`);
+      filter[field] = new mongoose.Types.ObjectId(value);
+    }
+  }
+
+  // Deliberately do not sort this large export query: sorting an unindexed,
+  // highly-filtered result can exceed MongoDB's in-memory sort limit.
+  const students = await Student.find(filter)
+    .select("_id studentSrn fatherName motherName gender dob category mobile whatsapp districtId blockDistrictId schoolDistrictId schoolNameManual schoolEntry classOfStudent")
+    .lean();
+
+  const districtIds = [...new Set(students.map(row => String(row.districtId || "")).filter(Boolean))];
+  const blockIds = [...new Set(students.map(row => String(row.blockDistrictId || "")).filter(Boolean))];
+  const schoolIds = [...new Set(students.map(row => String(row.schoolDistrictId || "")).filter(Boolean))];
+  const [districts, blocks, schools] = await Promise.all([
+    districtIds.length ? District.find({ _id: { $in: districtIds } }).select("districtName").lean() : [],
+    blockIds.length ? Block.find({ _id: { $in: blockIds } }).select("blockName").lean() : [],
+    schoolIds.length ? School.find({ _id: { $in: schoolIds } }).select("schoolName").lean() : [],
+  ]);
+  const districtMap = new Map(districts.map(row => [String(row._id), row.districtName]));
+  const blockMap = new Map(blocks.map(row => [String(row._id), row.blockName]));
+  const schoolMap = new Map(schools.map(row => [String(row._id), row.schoolName]));
+
+  const rows = students.map(student => ({
+    _id: String(student._id),
+    studentSrn: student.studentSrn || "",
+    fatherName: student.fatherName || "",
+    motherName: student.motherName || "",
+    gender: student.gender || "",
+    dob: student.dob ? new Date(student.dob).toISOString().slice(0, 10) : "",
+    category: student.category || "",
+    Mobile: student.mobile || "",
+    Whatsapp: student.whatsapp || "",
+    districtId: String(student.districtId || ""),
+    districtName: districtMap.get(String(student.districtId)) || "",
+    blockId: String(student.blockDistrictId || ""),
+    blockName: blockMap.get(String(student.blockDistrictId)) || "",
+    schoolDistrictId: String(student.schoolDistrictId || ""),
+    schoolName: student.schoolEntry === "manual" ? (student.schoolNameManual || "") : (schoolMap.get(String(student.schoolDistrictId)) || student.schoolNameManual || ""),
+    classOfStudent: student.classOfStudent ?? "",
+  }));
+
+  const workbook = XLSX.utils.book_new();
+  const worksheet = XLSX.utils.json_to_sheet(rows, { header: ["_id", "studentSrn", "fatherName", "motherName", "gender", "dob", "category", "Mobile", "Whatsapp", "districtId", "districtName", "blockId", "blockName", "schoolDistrictId", "schoolName", "classOfStudent"] });
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Students");
+  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${normalizedExam}_students_data.xlsx"`);
+  res.send(buffer);
 });
 
 export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) => {

@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "nodemon src/index.js",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "migrate:examination-center-index": "node scripts/migrate-examination-center-index.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.879.0",

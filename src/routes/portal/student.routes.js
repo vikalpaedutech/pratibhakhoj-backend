@@ -26,6 +26,7 @@ import {
   publicLevel1SchoolDashboard,
   exportPublicLevel1Dashboard,
   allRegistrationsDashboard,
+  exportAdminStudentsDataExcel,
   getAllRegistrationStudentForEdit,
   updateAllRegistrationStudent,
   deleteAllRegistrationStudent,
@@ -33,6 +34,7 @@ import {
 import { verifyJWT, optionalJWT } from "../../middlewares/auth/auth.middlewares.js";
 import { requireLevel1DashboardAccess, setDashboardView } from "../../middlewares/auth/dashboardAccess.middlewares.js";
 import { studentUpload, bulkUpload } from "../../middlewares/upload/student.upload.js";
+import { requireAdmin } from "../../middlewares/auth/admin.middlewares.js";
 
 const router = Router();
 
@@ -77,6 +79,7 @@ router.post(
 
 router.get("/", verifyJWT, listOfficialStudents);
 router.get("/dashboard", verifyJWT, dashboard);
+router.post("/admin-data/export", verifyJWT, requireAdmin, exportAdminStudentsDataExcel);
 router.get("/all-registrations/:examType", verifyJWT, allRegistrationsDashboard);
 router.get("/all-registrations/record/:id", verifyJWT, getAllRegistrationStudentForEdit);
 

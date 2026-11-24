@@ -42,7 +42,7 @@ const centerPayload = async (body) => {
     examLevel: "1", paperCount: null,
   };
   if (!payload.examinationCenter || !payload.examinationCenterCode || !Number.isFinite(payload.examinationCenterCapacity) || payload.examinationCenterCapacity < 1) {
-    throw new ApiError(400, "Center name, unique code and capacity (minimum 1) are required");
+    throw new ApiError(400, "Please enter center name, center code and a valid capacity (minimum 1).");
   }
   return payload;
 };
@@ -71,7 +71,7 @@ export const bulkCreateExaminationCenters = asyncHandler(async (req, res) => {
   }
   const operations = prepared.map((item) => ({
     updateOne: {
-      filter: { examinationCenterCode: item.examinationCenterCode },
+      filter: { examinationCenterCode: item.examinationCenterCode, examType: item.examType },
       update: { $set: item, $setOnInsert: { isActive: true } },
       upsert: true,
     },
@@ -296,11 +296,9 @@ export const listBlockSchoolCenterPreferences = asyncHandler(async (req, res) =>
   const program = ["MB", "HS100"].includes(String(req.query.program || "").toUpperCase())
     ? String(req.query.program).toUpperCase()
     : "MB";
-  const [schools, centers, otherBlockCenters, saved] = await Promise.all([
+  const [schools, centers, saved] = await Promise.all([
     School.find({ blockId: block._id, isActive: true }).sort({ schoolName: 1 }).lean(),
     ExaminationCenter.find({ blockId: block._id, districtId: block.districtId, isActive: true, examType: program }).sort({ createdAt: 1 }).lean(),
-    ExaminationCenter.find({ districtId: block.districtId, blockId: { $ne: block._id }, isActive: true, examType: program })
-      .sort({ blockName: 1, examinationCenter: 1 }).lean(),
     BlockSchoolCenterPreference.find({ blockId: block._id, program }).lean(),
   ]);
   const savedMap = new Map(saved.map(row => [String(row.schoolId), row]));
@@ -310,19 +308,14 @@ export const listBlockSchoolCenterPreferences = asyncHandler(async (req, res) =>
       ...school,
       preference1: pref?.preference1 || "",
       preference2: pref?.preference2 || "",
-      otherBlockPreference: pref?.otherBlockPreference || "",
     };
   });
-  res.json(new ApiResponse(200, { block, schools: rows, centers, otherBlockCenters }, "Block school preferences fetched"));
+  res.json(new ApiResponse(200, { block, schools: rows, centers }, "Block school preferences fetched"));
 });
 
 export const saveBlockSchoolCenterPreference = asyncHandler(async (req, res) => {
-  let { preference1 = null, otherBlockPreference = null } = req.body || {};
-  // Enforce a single preference per school and program at the API boundary too.
-  // If an alternate-block center is supplied, it takes precedence and the
-  // own-block preference is cleared; otherwise the alternate is cleared.
-  if (otherBlockPreference) preference1 = null;
-  else otherBlockPreference = null;
+  let { preference1 = null } = req.body || {};
+  // School preference is limited to one center in its own block. Clearing the dropdown clears the saved preference.
   const program = ["MB", "HS100"].includes(String(req.body.program || "").toUpperCase())
     ? String(req.body.program).toUpperCase()
     : "MB";
@@ -340,20 +333,6 @@ export const saveBlockSchoolCenterPreference = asyncHandler(async (req, res) => 
     if (!ownCenter) throw new ApiError(400, "Select a valid examination center from this block");
   }
 
-  // The optional alternate preference can use any active center in another block
-  // within the same district and for the same program.
-  if (otherBlockPreference) {
-    const alternateCenter = await ExaminationCenter.findOne({
-      _id: otherBlockPreference,
-      districtId: block.districtId,
-      blockId: { $ne: block._id },
-      isActive: true,
-      examType: program,
-    }).lean();
-    if (!alternateCenter) {
-      throw new ApiError(400, "Select a valid examination center from another block within this district");
-    }
-  }
 
   const row = await BlockSchoolCenterPreference.findOneAndUpdate(
     { blockId: block._id, schoolId: school._id, program },
@@ -363,7 +342,7 @@ export const saveBlockSchoolCenterPreference = asyncHandler(async (req, res) => 
       program,
       preference1,
       preference2: null,
-      otherBlockPreference,
+      otherBlockPreference: null,
     } },
     { upsert: true, new: true, runValidators: true }
   );
