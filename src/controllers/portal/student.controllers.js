@@ -652,7 +652,7 @@ export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) =>
 });
 
 export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
-  const examType = getExam(req.body.examType || req.query.examType).code;
+  const examType = getExam(req.query.examType || req.body.examType).code;
   await requireAllRegistrationDashboardAccess(req, examType);
 
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) throw new ApiError(400, "Invalid student ID");
@@ -666,13 +666,17 @@ export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
 
   if (!current) throw new ApiError(404, "Level 1 registration not found");
   const requestedSrn = String(req.body.studentSrn ?? current.studentSrn).trim();
+  const requestedClass = Number(req.body.classOfStudent ?? current.classOfStudent);
+  if (![8, 10].includes(requestedClass)) throw new ApiError(400, "Class must be 8 or 10.");
+  const targetExamType = requestedClass === 8 ? "MB" : "HS100";
+  if (targetExamType !== examType) await requireAllRegistrationDashboardAccess(req, targetExamType);
   // Keep the stored SRN as-is when it has not been changed. Format and
   // duplicate checks apply only to an actual SRN change.
-  if (requestedSrn !== String(current.studentSrn || "").trim()) {
+  if (requestedSrn !== String(current.studentSrn || "").trim() || targetExamType !== current.examType) {
     if (!/^\d{10}$/.test(requestedSrn)) {
       throw new ApiError(400, "If you change the SRN, it must be exactly 10 digits.");
     }
-    const duplicate = await Student.findOne({ _id: { $ne: current._id }, studentSrn: requestedSrn, examType, isActive: true }).select("_id").lean();
+    const duplicate = await Student.findOne({ _id: { $ne: current._id }, studentSrn: requestedSrn, examType: targetExamType, isActive: true }).select("_id").lean();
     if (duplicate) throw new ApiError(409, "This SRN is already registered for this examination.");
   }
   const data = sanitize(
@@ -680,7 +684,8 @@ export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
     examType,
     { allowClassChange: true }
   );
-  await validateStudent(data, examType, {
+  data.classOfStudent = requestedClass;
+  await validateStudent(data, targetExamType, {
     allowBlankMotherName: true,
     allowExistingSrn: requestedSrn === String(current.studentSrn || "").trim(),
   });
@@ -702,6 +707,7 @@ export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
 
   try {
     Object.assign(current, data, fileData);
+    current.examType = targetExamType;
     current.updatedBy = req.user._id;
     current.isVerified = false;
     current.verificationStatus = "Pending";
@@ -1120,7 +1126,9 @@ export const updateOfficialStudent = asyncHandler(async (req, res) => {
       classOfStudent: existing.classOfStudent,
     };
 
-    await validateStudent(merged, existing.examType);
+    await validateStudent(merged, existing.examType, {
+      allowBlankMotherName: ownedByCurrentUser,
+    });
     await ensurePayloadInRegion(req.user._id, merged);
   } else {
     // Validate the existing location as well, so an owner cannot move a
