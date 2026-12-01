@@ -7,6 +7,7 @@ import { BlockCenterRequirement } from "../../models/portal/blockCenterRequireme
 import { BlockSchoolCenterPreference } from "../../models/portal/blockSchoolCenterPreference.models.js";
 import { UserRegionAccess } from "../../models/portal/userRegionAccess.models.js";
 import { Role } from "../../models/portal/role.models.js";
+import { User } from "../../models/portal/user.models.js";
 import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
@@ -347,4 +348,124 @@ export const saveBlockSchoolCenterPreference = asyncHandler(async (req, res) => 
     { upsert: true, new: true, runValidators: true }
   );
   res.json(new ApiResponse(200, row, "School preferences saved"));
+});
+
+
+// Reporting dashboard for school-to-center preferences.
+export const getSchoolPreferenceDashboardReport = asyncHandler(async (req, res) => {
+  const allDistricts = await District.find({ isActive: true }).sort({ districtName: 1 }).lean();
+  const allowedDistricts = [];
+  for (const district of allDistricts) {
+    try { await assertDistrictRegionAccess(req, district._id); allowedDistricts.push(district); }
+    catch (error) { if (error.statusCode !== 403) throw error; }
+  }
+  const districtIds = allowedDistricts.map(d => d._id);
+  const selectedDistrictId = req.query.districtId && districtIds.some(id => String(id) === String(req.query.districtId))
+    ? req.query.districtId : null;
+  const blockFilter = { isActive: true, districtId: selectedDistrictId || { $in: districtIds } };
+  if (req.query.blockId) blockFilter._id = req.query.blockId;
+  const [blocks, filterBlocks] = await Promise.all([
+    Block.find(blockFilter).populate("districtId", "districtName").sort({ blockName: 1 }).lean(),
+    Block.find({ isActive: true, districtId: { $in: districtIds } }).select("districtId blockName").sort({ blockName: 1 }).lean(),
+  ]);
+  const blockIds = blocks.map(b => b._id);
+  const [centers, prefs, schools, requirements, dssRole, dssUsers] = await Promise.all([
+    ExaminationCenter.find({ blockId: { $in: blockIds }, isActive: true, examType: { $in: ["MB", "HS100"] } }).lean(),
+    BlockSchoolCenterPreference.find({ blockId: { $in: blockIds }, program: { $in: ["MB", "HS100"] } }).lean(),
+    School.find({ blockId: { $in: blockIds }, isActive: true }).select("schoolName schoolCode districtId blockId").lean(),
+    BlockCenterRequirement.find({ blockId: { $in: blockIds } }).select("blockId centersRequiredMB centersRequiredHS100").lean(),
+    Role.findOne({ code: "DSS", isActive: true }).lean(),
+    User.find({ isActive: true }).select("name contact roleId").lean(),
+  ]);
+  const schoolMap = new Map(schools.map(s => [String(s._id), s]));
+  const centerMap = new Map(centers.map(c => [String(c._id), c]));
+  const blockMap = new Map(blocks.map(b => [String(b._id), b]));
+  const requirementMap = new Map(requirements.map(r => [String(r.blockId), r]));
+  const countByCenter = new Map();
+  const schoolRowsByProgram = { MB: [], HS100: [] };
+
+  // Count each school once against each center it selected (first or second preference).
+  for (const pref of prefs) {
+    for (const centerId of [pref.preference1, pref.preference2]) {
+      if (!centerId) continue;
+      const center = centerMap.get(String(centerId));
+      if (!center || center.examType !== pref.program) continue;
+      if (!countByCenter.has(String(center._id))) countByCenter.set(String(center._id), new Set());
+      countByCenter.get(String(center._id)).add(String(pref.schoolId));
+    }
+    // Preserve the existing MB/HS100 detailed school report logic and source.
+    if (!pref.preference1) continue;
+    const center = centerMap.get(String(pref.preference1));
+    const school = schoolMap.get(String(pref.schoolId));
+    if (!center || !school) continue;
+    schoolRowsByProgram[pref.program].push({
+      district: blockMap.get(String(pref.blockId))?.districtId?.districtName || center.districtName || "",
+      block: blockMap.get(String(pref.blockId))?.blockName || center.blockName || "",
+      schoolName: school.schoolName || "",
+      centerName: center.examinationCenter || "",
+    });
+  }
+
+  const summary = blocks.map((block, index) => {
+    const requirement = requirementMap.get(String(block._id));
+    return {
+      sno: index + 1,
+      district: block.districtId?.districtName || "",
+      districtId: String(block.districtId?._id || block.districtId),
+      block: block.blockName,
+      blockId: String(block._id),
+      // These columns intentionally represent required center counts, not school preference totals.
+      mbCount: Number(requirement?.centersRequiredMB || 0),
+      hs100Count: Number(requirement?.centersRequiredHS100 || 0),
+    };
+  });
+  const centerRows = centers.map((center, index) => ({
+    sno: index + 1, district: center.districtName || "",
+    block: center.blockName || "", centerName: center.examinationCenter,
+    examType: center.examType, preferredSchools: countByCenter.get(String(center._id))?.size || 0,
+    blockId: String(center.blockId),
+  }));
+  const dssUsersOnly = dssRole ? dssUsers.filter(u => String(u.roleId) === String(dssRole._id)) : [];
+  const dssIds = dssUsersOnly.map(u => u._id);
+  const assignments = dssIds.length ? await UserRegionAccess.find({ userId: { $in: dssIds }, scope: { $in: ["district", "block", "school", "global"] } }).lean() : [];
+  const assignedDistrictsByUser = new Map();
+  for (const user of dssUsersOnly) assignedDistrictsByUser.set(String(user._id), new Set());
+  for (const a of assignments) {
+    const userDistricts = assignedDistrictsByUser.get(String(a.userId));
+    if (!userDistricts) continue;
+    if (a.scope === "global") allowedDistricts.forEach(d => userDistricts.add(String(d._id)));
+    if (a.districtId) userDistricts.add(String(a.districtId));
+    if (a.blockId) {
+      const assignedBlock = await Block.findById(a.blockId).select("districtId").lean();
+      if (assignedBlock) userDistricts.add(String(assignedBlock.districtId));
+    }
+    if (a.schoolId) {
+      const assignedSchool = await School.findById(a.schoolId).select("districtId").lean();
+      if (assignedSchool) userDistricts.add(String(assignedSchool.districtId));
+    }
+  }
+  const dssRows = [];
+  for (const user of dssUsersOnly) {
+    const userDistricts = assignedDistrictsByUser.get(String(user._id)) || new Set();
+    for (const district of allowedDistricts.filter(d => userDistricts.has(String(d._id)) && (!selectedDistrictId || String(d._id) === String(selectedDistrictId)))) {
+      const districtBlockIds = blocks.filter(b => String(b.districtId?._id || b.districtId) === String(district._id)).map(b => String(b._id));
+      const districtRequirements = requirements.filter(r => districtBlockIds.includes(String(r.blockId)));
+      dssRows.push({
+        sno: dssRows.length + 1,
+        roleName: dssRole?.name || "DSS",
+        assignedDistrict: district.districtName,
+        contact: user.contact || "",
+        mbCount: districtRequirements.reduce((sum, r) => sum + Number(r.centersRequiredMB || 0), 0),
+        hs100Count: districtRequirements.reduce((sum, r) => sum + Number(r.centersRequiredHS100 || 0), 0),
+      });
+    }
+  }
+  res.json(new ApiResponse(200, {
+    districts: allowedDistricts.map(d => ({ _id: String(d._id), districtName: d.districtName })),
+    blocks: filterBlocks.map(b => ({ _id: String(b._id), districtId: String(b.districtId), blockName: b.blockName })),
+    summary, centers: centerRows,
+    mbSchools: schoolRowsByProgram.MB.map((r, i) => ({ sno: i + 1, ...r })),
+    hs100Schools: schoolRowsByProgram.HS100.map((r, i) => ({ sno: i + 1, ...r })),
+    dss: dssRows,
+  }, "School preference dashboard report fetched"));
 });
