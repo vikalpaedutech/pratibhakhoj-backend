@@ -163,6 +163,13 @@ export const seedPermissions = async () => {
       description: "Allows authorised users to manage block-wise requirements, create and manage examination centers, and assign school preferences to examination centers.",
       isActive: true,
     },
+    {
+      code: "SCHOOL_PREFERENCE_DASHBOARD",
+      name: "School Preference Dash",
+      module: "Examination Management",
+      description: "Allows authorised users to view the school preference dashboard and detailed reports.",
+      isActive: true,
+    },
     ...[
       ["OFFICIAL_HOME", "Official Dashboard", "Dashboard", "Show the official home dashboard."],
       ["OFFICIAL_MB_REGISTRATIONS", "Mission Buniyaad Registrations", "Registration", "Access Mission Buniyaad registration."],

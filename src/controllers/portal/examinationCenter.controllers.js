@@ -48,6 +48,26 @@ const centerPayload = async (body) => {
   return payload;
 };
 
+
+
+// Reuse a previously deactivated center with the same code/program instead of
+// letting inactive historical records block a new active center.
+const createOrReactivateExaminationCenter = async (payload, userId) => {
+  const existing = await ExaminationCenter.findOne({
+    examinationCenterCode: payload.examinationCenterCode,
+    examType: payload.examType,
+  });
+  if (existing?.isActive) {
+    throw new ApiError(409, "An active examination center with this code and exam type already exists.");
+  }
+  if (existing) {
+    Object.assign(existing, payload, { isActive: true, createdBy: userId || null });
+    await existing.save();
+    return existing;
+  }
+  return ExaminationCenter.create({ ...payload, isActive: true, createdBy: userId || null });
+};
+
 export const listExaminationCenters = asyncHandler(async (req, res) => {
   const filter = { isActive: true };
   for (const key of ["districtId", "blockId"]) if (req.query[key]) filter[key] = req.query[key];
@@ -57,7 +77,7 @@ export const listExaminationCenters = asyncHandler(async (req, res) => {
 });
 
 export const createExaminationCenter = asyncHandler(async (req, res) => {
-  const row = await ExaminationCenter.create(await centerPayload(req.body));
+  const row = await createOrReactivateExaminationCenter(await centerPayload(req.body), req.user?._id);
   res.status(201).json(new ApiResponse(201, row, "Examination center created"));
 });
 
@@ -73,7 +93,7 @@ export const bulkCreateExaminationCenters = asyncHandler(async (req, res) => {
   const operations = prepared.map((item) => ({
     updateOne: {
       filter: { examinationCenterCode: item.examinationCenterCode, examType: item.examType },
-      update: { $set: item, $setOnInsert: { isActive: true } },
+      update: { $set: { ...item, isActive: true, createdBy: req.user?._id || null } },
       upsert: true,
     },
   }));
@@ -245,11 +265,11 @@ export const createBlockExaminationCenter = asyncHandler(async (req, res) => {
   if (!requirement) throw new ApiError(400, "Submit block details before creating center preferences");
   const program = ["MB", "HS100"].includes(String(req.body.examType || "").toUpperCase()) ? String(req.body.examType).toUpperCase() : "MB";
   const requiredCenters = program === "HS100" ? Number(requirement.centersRequiredHS100 ?? requirement.totalCentersRequired ?? 0) : Number(requirement.centersRequiredMB ?? requirement.totalCentersRequired ?? 0);
+  const payload = await centerPayload({ ...req.body, examType: program, districtId: block.districtId._id, blockId: block._id });
   const currentCenters = await ExaminationCenter.countDocuments({ blockId: block._id, isActive: true, examType: program });
   if (currentCenters >= requiredCenters) throw new ApiError(400, `Required ${program} center limit reached (${requiredCenters}) for this block`);
-  const payload = await centerPayload({ ...req.body, examType: program, districtId: block.districtId._id, blockId: block._id });
   const schoolRows = await normalizeCenterSchools(block._id, req.body.schools || []);
-  const center = await ExaminationCenter.create(payload);
+  const center = await createOrReactivateExaminationCenter(payload, req.user?._id);
   if (schoolRows.length) await SchoolPreference.insertMany(schoolRows.map((row) => ({ ...row, examinationCenter: center._id, examinationCenterCode: center.examinationCenterCode, examinationCenterName: center.examinationCenter })));
   res.status(201).json(new ApiResponse(201, { ...center.toObject(), totalPreferredSchools: schoolRows.length }, "Center and school preferences created"));
 });
@@ -373,7 +393,7 @@ export const getSchoolPreferenceDashboardReport = asyncHandler(async (req, res) 
     ExaminationCenter.find({ blockId: { $in: blockIds }, isActive: true, examType: { $in: ["MB", "HS100"] } }).lean(),
     BlockSchoolCenterPreference.find({ blockId: { $in: blockIds }, program: { $in: ["MB", "HS100"] } }).lean(),
     School.find({ blockId: { $in: blockIds }, isActive: true }).select("schoolName schoolCode districtId blockId").lean(),
-    BlockCenterRequirement.find({ blockId: { $in: blockIds } }).select("blockId centersRequiredMB centersRequiredHS100").lean(),
+    BlockCenterRequirement.find({ blockId: { $in: blockIds } }).select("blockId centersRequiredMB centersRequiredHS100 expectedRegistrationsMB expectedRegistrationsHS100").lean(),
     Role.findOne({ code: "DSS", isActive: true }).lean(),
     User.find({ isActive: true }).select("name contact roleId").lean(),
   ]);
@@ -417,6 +437,8 @@ export const getSchoolPreferenceDashboardReport = asyncHandler(async (req, res) 
       // These columns intentionally represent required center counts, not school preference totals.
       mbCount: Number(requirement?.centersRequiredMB || 0),
       hs100Count: Number(requirement?.centersRequiredHS100 || 0),
+      expectedRegistrationsMB: Number(requirement?.expectedRegistrationsMB || 0),
+      expectedRegistrationsHS100: Number(requirement?.expectedRegistrationsHS100 || 0),
     };
   });
   const centerRows = centers.map((center, index) => ({

@@ -13,8 +13,14 @@ const schema = new Schema({
   examType: { type: String, trim: true, default: "" },
   examLevel: { type: String, trim: true, default: "" },
   paperCount: { type: Number, min: 0, default: 0 },
+  // User who originally created this examination center.
+  // Optional to remain compatible with centers created before this field existed.
+  createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 
-schema.index({ examinationCenterCode: 1, examType: 1 }, { unique: true, name: "center_code_exam_type_unique" });
+schema.index(
+  { examinationCenterCode: 1, examType: 1 },
+  { unique: true, name: "center_code_exam_type_unique", partialFilterExpression: { isActive: true } }
+);
 export const ExaminationCenter = db.models.ExaminationCenter || db.model("ExaminationCenter", schema, "examinationcenters");
