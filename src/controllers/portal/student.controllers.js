@@ -1847,6 +1847,24 @@ export const downloadAcknowledgement = asyncHandler(async (req, res) => {
 
   if (!student) throw new ApiError(404, "Acknowledgement slip not found");
 
+  const isDownloadRequest = String(req.query.download || "") === "1";
+  if (!req.user && isDownloadRequest) {
+    const requestedSrn = String(req.query.srn || "").trim();
+    const requestedMobile = String(req.query.mobile || "").replace(/\\D/g, "");
+    const registeredMobile = String(student.mobile || "").replace(/\\D/g, "");
+
+    if (!requestedSrn || !requestedMobile) {
+      throw new ApiError(400, "SRN and registered mobile number are required to download the acknowledgement slip.");
+    }
+    if (
+      requestedSrn !== String(student.studentSrn || "").trim() ||
+      !registeredMobile ||
+      requestedMobile !== registeredMobile
+    ) {
+      throw new ApiError(403, "SRN or registered mobile number does not match our records. Please check your details.");
+    }
+  }
+
   const exam = getExam(student.examType);
   const hideSlipId = !req.user && String(req.query.preview || "") === "1";
   const acknowledgementStudent = hideSlipId ? { ...student, slipId: "" } : student;
