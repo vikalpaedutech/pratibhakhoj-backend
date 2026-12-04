@@ -46,8 +46,8 @@ router.get("/public-level1-dashboard/:examType/export", verifyJWT, exportPublicL
 router.get("/official/check/:srn", verifyJWT, checkOfficialStudentBySrn);
 router.get("/official/:srn", verifyJWT, getOfficialStudentForEdit);
 router.get("/public/status/:srn", getPublicRegistrationStatus);
-router.get("/public/:srn", getStudentForEdit);
-router.get("/acknowledgement/:slipId", downloadAcknowledgement);
+router.get("/public/:srn", optionalJWT, getStudentForEdit);
+router.get("/acknowledgement/:slipId", optionalJWT, downloadAcknowledgement);
 
 router.post(
   "/public-register",
@@ -60,6 +60,7 @@ router.post(
 
 router.put(
   "/public/:srn",
+  optionalJWT,
   studentUpload.fields([
     { name: "studentImage", maxCount: 1 },
     { name: "previousClassResult", maxCount: 1 },

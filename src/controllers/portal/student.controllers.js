@@ -327,11 +327,15 @@ const createStudent = async (
   }
 
   const fileData = await saveFiles(files);
-  const slipId = generateSlipId(data.name, data.studentSrn);
-
-  const slipExists = await Student.exists({ slipId });
-  if (slipExists) {
-    throw new ApiError(409, "Unable to generate a unique acknowledgement slip ID. Please contact the administrator.");
+  let slipId = generateSlipId(data.name, data.studentSrn);
+  let slipAttempts = 0;
+  while (await Student.exists({ slipId })) {
+    slipAttempts += 1;
+    if (slipAttempts >= 10) {
+      throw new ApiError(409, "Unable to generate a unique acknowledgement slip ID. Please try again.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    slipId = generateSlipId(data.name, data.studentSrn);
   }
 
   return Student.create({
@@ -471,13 +475,14 @@ const collectStudentDetailChanges = (before, after) => {
   return changes;
 };
 
-const createStudentUpdateLog = async ({ student, before, updatedBy, source }) => {
+const createStudentUpdateLog = async ({ student, before, updatedBy, source, slipId = null }) => {
   const changes = collectStudentDetailChanges(before, student);
   if (!changes.length) return null;
   try {
     return await StudentLog.create({
       studentId: student._id,
       updatedBy: updatedBy || null,
+      slipId: slipId || null,
       examType: student.examType,
       examinationLevel: student.examinationLevel || 1,
       action: "UPDATE",
@@ -881,6 +886,9 @@ export const getStudentForEdit = asyncHandler(async (req, res) => {
   if (student.isVerified || student.verificationStatus === "Verified") {
     throw new ApiError(403, "Verified registrations cannot be edited");
   }
+  if (!req.user && String(req.query.slipId || "").trim() !== String(student.slipId || "")) {
+    throw new ApiError(403, "SRN and Slip ID do not match. Please check your details.");
+  }
 
   const responseStudent = { ...student };
 
@@ -912,7 +920,10 @@ export const updatePublicStudent = asyncHandler(async (req, res) => {
   });
 
   if (!current) throw new ApiError(404, "Student registration not found");
-  if (current.isVerified) throw new ApiError(403, "Verified registrations can only be updated by an official");
+  if (current.isVerified || current.verificationStatus === "Verified") throw new ApiError(403, "Verified registrations can only be updated by an official");
+  if (!req.user && String(req.body.slipId || "").trim() !== String(current.slipId || "")) {
+    throw new ApiError(403, "SRN and Slip ID do not match. Registration was not updated.");
+  }
 
   const data = sanitize(
     { ...current.toObject(), ...req.body, studentSrn: req.params.srn },
@@ -945,8 +956,9 @@ export const updatePublicStudent = asyncHandler(async (req, res) => {
   await createStudentUpdateLog({
     student: current,
     before: beforeUpdate,
-    updatedBy: null,
+    updatedBy: req.user?._id || null,
     source: "PUBLIC",
+    slipId: !req.user ? current.slipId : null,
   });
 
   res.json(new ApiResponse(200, current, "Registration updated successfully"));
@@ -1836,6 +1848,8 @@ export const downloadAcknowledgement = asyncHandler(async (req, res) => {
   if (!student) throw new ApiError(404, "Acknowledgement slip not found");
 
   const exam = getExam(student.examType);
+  const hideSlipId = !req.user && String(req.query.preview || "") === "1";
+  const acknowledgementStudent = hideSlipId ? { ...student, slipId: "" } : student;
   const [district, block, school] = await Promise.all([
     student.districtId ? District.findById(student.districtId).lean() : null,
     student.blockDistrictId ? Block.findById(student.blockDistrictId).lean() : null,
@@ -1843,7 +1857,7 @@ export const downloadAcknowledgement = asyncHandler(async (req, res) => {
   ]);
 
   await createL1AcknowledgementSlip({
-    student,
+    student: acknowledgementStudent,
     exam,
     district,
     block,

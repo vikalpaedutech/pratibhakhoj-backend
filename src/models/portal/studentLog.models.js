@@ -24,6 +24,7 @@ const schema = new Schema(
       default: null,
       index: true,
     },
+    slipId: { type: String, default: null, trim: true, index: true },
     examType: {
       type: String,
       enum: ["MB", "HS100"],
