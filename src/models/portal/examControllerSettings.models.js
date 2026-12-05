@@ -16,6 +16,10 @@ const schema = new Schema({
   ] },
   examActive: { type: Boolean, default: true },
   landingMessage: { type: String, trim: true, default: "Registrations coming soon" },
+  registrationControls: {
+    MB: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
+    HS100: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
+  },
 }, { timestamps: true });
 
 export const ExamControllerSettings = db.models.ExamControllerSettings || db.model("ExamControllerSettings", schema, "exam_controller_settings");

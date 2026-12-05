@@ -43,3 +43,12 @@ export const bulkRegionUpload=asyncHandler(async(req,res)=>{
  }catch(e){errors.push({row:i+2,message:e.message})}}
  res.json(new ApiResponse(200,{added,errors},"Region bulk upload completed"));
 });
+
+export const exportRegionData = asyncHandler(async (_req,res)=>{
+ const [districts,blocks,schools]=await Promise.all([District.find().lean(),Block.find().lean(),School.find().lean()]);
+ const dm=new Map(districts.map(x=>[String(x._id),x])); const bm=new Map(blocks.map(x=>[String(x._id),x]));
+ const rows=[["districtId","districtName","blockId","blockName","schoolId","schoolName"]];
+ for(const school of schools){const d=dm.get(String(school.districtId));const b=bm.get(String(school.blockId));rows.push([String(school.districtId||""),d?.districtName||"",String(school.blockId||""),b?.blockName||"",String(school._id),school.schoolName||""]);}
+ const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rows),"Regions");const buffer=XLSX.write(wb,{type:"buffer",bookType:"xlsx"});
+ res.setHeader("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");res.setHeader("Content-Disposition",'attachment; filename="regions-export.xlsx"');res.send(buffer);
+});

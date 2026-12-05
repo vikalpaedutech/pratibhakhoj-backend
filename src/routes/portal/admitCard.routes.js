@@ -1,0 +1,21 @@
+import { Router } from "express";
+import { verifyJWT } from "../../middlewares/auth/auth.middlewares.js";
+import { requireAdmin } from "../../middlewares/auth/admin.middlewares.js";
+import {
+  listSchedules, saveSchedule, updateSchedule, deleteSchedule, generateAdmitCards,
+  listAdmitCards, markAdmitCardDownloaded, exportRegions, deleteAdmitCard, bulkDeleteAdmitCards
+} from "../../controllers/portal/admitCard.controllers.js";
+
+const router = Router();
+router.use(verifyJWT, requireAdmin);
+router.get("/schedules", listSchedules);
+router.post("/schedules", saveSchedule);
+router.patch("/schedules/:id", updateSchedule);
+router.delete("/schedules/:id", deleteSchedule);
+router.post("/generate", generateAdmitCards);
+router.get("/", listAdmitCards);
+router.delete("/bulk", bulkDeleteAdmitCards);
+router.delete("/:id", deleteAdmitCard);
+router.patch("/:id/downloaded", markAdmitCardDownloaded);
+router.get("/regions/export", exportRegions);
+export default router;

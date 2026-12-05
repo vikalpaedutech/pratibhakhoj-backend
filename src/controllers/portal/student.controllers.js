@@ -19,6 +19,7 @@ import { deleteFromSpaces, getSignedUrlForSpacesKey } from "../../utils/space.ut
 import { createL1AcknowledgementSlip } from "../acknowledgment-slips/L1AcknowledgementSlip.js";
 import { createZip } from "../../utils/zip.utils.js";
 import { hasEffectiveDashboardAccess, hasAllRegistrationAccess } from "../../services/portal/dashboardAccess.services.js";
+import { assertRegistrationOpen } from "./examController.controllers.js";
 
 const examConfig = {
   MB: { name: "Mission Buniyaad", classOfStudent: 8 },
@@ -631,6 +632,7 @@ export const exportAdminStudentsDataExcel = asyncHandler(async (req, res) => {
 });
 
 export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType);
   const examType = getExam(req.query.examType).code;
   await requireAllRegistrationDashboardAccess(req, examType);
 
@@ -657,6 +659,7 @@ export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) =>
 });
 
 export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType || req.body.examType);
   const examType = getExam(req.query.examType || req.body.examType).code;
   await requireAllRegistrationDashboardAccess(req, examType);
 
@@ -756,6 +759,7 @@ export const deleteAllRegistrationStudent = asyncHandler(async (req, res) => {
 });
 
 export const checkStudentBySrn = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType);
   const srn = String(req.params.srn || "").trim();
   const examType = getExam(req.query.examType).code;
 
@@ -791,6 +795,7 @@ export const checkStudentBySrn = asyncHandler(async (req, res) => {
 });
 
 export const checkOfficialStudentBySrn = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType);
   const srn = String(req.params.srn || "").trim();
   const examType = getExam(req.query.examType).code;
 
@@ -848,6 +853,7 @@ export const checkOfficialStudentBySrn = asyncHandler(async (req, res) => {
 });
 
 export const publicRegisterStudent = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.body.examType);
   const student = await createStudent(req.body, {
     examType: req.body.examType,
     files: req.files || {},
@@ -875,6 +881,7 @@ export const getPublicRegistrationStatus = asyncHandler(async (req, res) => {
 });
 
 export const getStudentForEdit = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType);
   const examType = getExam(req.query.examType).code;
   const student = await Student.findOne({
     studentSrn: req.params.srn,
@@ -911,6 +918,7 @@ export const getStudentForEdit = asyncHandler(async (req, res) => {
 });
 
 export const updatePublicStudent = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.body.examType || req.query.examType);
   const examType = getExam(req.body.examType || req.query.examType).code;
 
   const current = await Student.findOne({
@@ -965,6 +973,7 @@ export const updatePublicStudent = asyncHandler(async (req, res) => {
 });
 
 export const officialRegisterStudent = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.body.examType);
   const payload = sanitize(req.body, req.body.examType);
   await validateStudent(payload, req.body.examType);
   await ensurePayloadInRegion(req.user._id, payload);
@@ -1050,6 +1059,7 @@ export const listOfficialStudents = asyncHandler(async (req, res) => {
 });
 
 export const getOfficialStudentForEdit = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.query.examType);
   const examType = getExam(req.query.examType).code;
   const student = await Student.findOne({
     studentSrn: req.params.srn,
@@ -1073,6 +1083,7 @@ export const getOfficialStudentForEdit = asyncHandler(async (req, res) => {
 });
 
 export const updateOfficialStudent = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen((await Student.findById(req.params.id).select('examType').lean())?.examType);
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
     throw new ApiError(400, "Invalid student ID");
   }
@@ -2026,6 +2037,7 @@ export const generateBulkTemplate = asyncHandler(async (req, res) => {
 });
 
 export const bulkRegisterStudents = asyncHandler(async (req, res) => {
+  await assertRegistrationOpen(req.body.examType);
   if (!req.file) throw new ApiError(400, "Excel file is required");
 
   const workbook = XLSX.read(req.file.buffer, { type: "buffer" });

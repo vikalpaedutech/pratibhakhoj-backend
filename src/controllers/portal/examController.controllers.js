@@ -21,11 +21,25 @@ export const readExamSettings = async () => {
   return settings?.toObject ? settings.toObject() : settings;
 };
 
+export const assertRegistrationOpen = async (examType) => {
+  const code = String(examType || "").toUpperCase();
+  if (!["MB", "HS100"].includes(code)) return;
+  const settings = await readExamSettings();
+  const control = settings.registrationControls?.[code];
+  if (control?.enabled === false) {
+    throw new ApiError(403, control.message || `${code} registration is currently closed.`);
+  }
+};
+
 export const publicExamSettings = asyncHandler(async (_req, res) => {
   const settings = await readExamSettings();
   res.json(new ApiResponse(200, {
     examActive: settings.examActive !== false,
     landingMessage: settings.landingMessage || "Registrations coming soon",
+    registrationControls: {
+      MB: { enabled: settings.registrationControls?.MB?.enabled !== false, message: settings.registrationControls?.MB?.message || "" },
+      HS100: { enabled: settings.registrationControls?.HS100?.enabled !== false, message: settings.registrationControls?.HS100?.message || "" },
+    },
     helplines: (settings.helplines || []).slice().sort((a, b) => a.order - b.order).map(({ label, number, order }) => ({ label, number, order })),
   }, "Exam settings fetched"));
 });
@@ -39,6 +53,25 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
   await readExamSettings();
   const updates = {};
   if (typeof req.body.examActive === "boolean") updates.examActive = req.body.examActive;
+  if (req.body.registrationControls !== undefined) {
+    if (!req.body.registrationControls || typeof req.body.registrationControls !== "object" || Array.isArray(req.body.registrationControls)) {
+      throw new ApiError(400, "Registration controls must be an object");
+    }
+    // Update only the class controls explicitly supplied by the client. This
+    // prevents changing one class from silently reopening the other class.
+    for (const code of ["MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.registrationControls, code)) continue;
+      const item = req.body.registrationControls[code] || {};
+      if (typeof item.enabled !== "boolean") {
+        throw new ApiError(400, `${code} registration enabled status must be true or false`);
+      }
+      const message = String(item.message || "").trim();
+      if (item.enabled === false && !message) throw new ApiError(400, `${code} closure message is required`);
+      if (message.length > 1000) throw new ApiError(400, `${code} message must be 1000 characters or fewer`);
+      updates[`registrationControls.${code}.enabled`] = item.enabled;
+      updates[`registrationControls.${code}.message`] = message;
+    }
+  }
   if (req.body.landingMessage !== undefined) {
     const message = String(req.body.landingMessage || "").trim();
     if (!message) throw new ApiError(400, "Landing page message is required");
