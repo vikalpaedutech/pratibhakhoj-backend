@@ -360,3 +360,161 @@ export const downloadPublicHs100AdmitCard = asyncHandler(async (req, res) => {
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
   res.send(buffer);
 });
+
+
+// Allocation preview used by the admin report. Includes every active student,
+// irrespective of verification status, and does not create/update admit cards.
+export const getAllocationReport = asyncHandler(async (req, res) => {
+  const examType = String(req.query.examType || "MB").toUpperCase();
+  if (!["MB", "HS100"].includes(examType)) throw new ApiError(400, "Select a valid examType");
+
+  const [centers, students] = await Promise.all([
+    ExaminationCenter.find({ isActive: true, examType }).sort({ districtName: 1, blockName: 1, examinationCenter: 1 }).lean(),
+    Student.find({ examType, isActive: true })
+      .select("_id districtId blockDistrictId schoolDistrictId schoolEntry schoolNameManual")
+      .sort({ districtId: 1, blockDistrictId: 1, _id: 1 }).lean(),
+  ]);
+
+  const centerById = new Map(centers.map(center => [String(center._id), center]));
+  const schoolIds = [...new Set(students.map(s => s.schoolDistrictId).filter(Boolean).map(String))];
+  const [schoolPrefs, blockPrefs, schools, districts, blocks] = await Promise.all([
+    schoolIds.length ? SchoolPreference.find({ schoolId: { $in: schoolIds } }).sort({ updatedAt: -1 }).lean() : [],
+    schoolIds.length ? BlockSchoolCenterPreference.find({ schoolId: { $in: schoolIds }, program: examType }).lean() : [],
+    schoolIds.length ? School.find({ _id: { $in: schoolIds } }).populate("districtId", "districtName").populate("blockId", "blockName").lean() : [],
+    District.find({ _id: { $in: [...new Set(students.map(s => String(s.districtId)).filter(Boolean))] } }).lean(),
+    Block.find({ _id: { $in: [...new Set(students.map(s => String(s.blockDistrictId)).filter(Boolean))] } }).lean(),
+  ]);
+
+  const schoolById = new Map(schools.map(school => [String(school._id), school]));
+  const districtById = new Map(districts.map(district => [String(district._id), district]));
+  const blockById = new Map(blocks.map(block => [String(block._id), block]));
+  const schoolCenter = new Map();
+  for (const pref of schoolPrefs) {
+    const key = String(pref.schoolId);
+    if (!schoolCenter.has(key) && pref.examinationCenter) schoolCenter.set(key, String(pref.examinationCenter));
+  }
+  const blockCenter = new Map();
+  for (const pref of blockPrefs) {
+    const key = String(pref.schoolId);
+    const id = pref.preference1 || pref.preference2 || pref.otherBlockPreference;
+    if (id) blockCenter.set(key, String(id));
+  }
+
+  const allocation = new Map(centers.map(c => [String(c._id), 0]));
+  const schoolCenterAllocation = new Map();
+  const pendingByBlock = new Map();
+
+  const getSchoolIdentity = (student) => {
+    const schoolId = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const school = schoolId ? schoolById.get(schoolId) : null;
+    const schoolName = school?.schoolName || student.schoolNameManual || "School not recorded";
+    const key = schoolId ? `school:${schoolId}` : `manual:${String(student.districtId || "")}:${String(student.blockDistrictId || "")}:${schoolName.trim().toLowerCase()}`;
+    return {
+      key,
+      school: schoolName,
+      district: school?.districtId?.districtName || districtById.get(String(student.districtId))?.districtName || "",
+      block: school?.blockId?.blockName || blockById.get(String(student.blockDistrictId))?.blockName || "",
+    };
+  };
+
+  const addSchoolAllocation = (student, center) => {
+    const school = getSchoolIdentity(student);
+    const centerId = String(center._id);
+    const key = `${school.key}|${centerId}`;
+    const existing = schoolCenterAllocation.get(key) || {
+      district: school.district || center.districtName || "",
+      block: school.block || center.blockName || "",
+      school: school.school,
+      centers: center.examinationCenter || "",
+      examinationCenterDistrict: center.districtName || "",
+      examinationCenterBlock: center.blockName || "",
+      examType,
+      _schoolKey: school.key,
+      _centerId: centerId,
+    };
+    existing._count = (existing._count || 0) + 1;
+    schoolCenterAllocation.set(key, existing);
+  };
+
+  for (const student of students) {
+    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
+    if (preferredId && centerById.has(preferredId)) {
+      const center = centerById.get(preferredId);
+      allocation.set(preferredId, (allocation.get(preferredId) || 0) + 1);
+      addSchoolAllocation(student, center);
+      continue;
+    }
+    const blockKey = String(student.blockDistrictId || "");
+    if (!pendingByBlock.has(blockKey)) pendingByBlock.set(blockKey, []);
+    pendingByBlock.get(blockKey).push(student);
+  }
+
+  // Allocate non-preference students to the least-loaded active center in their own block.
+  for (const [blockId, pending] of pendingByBlock) {
+    const blockCenters = centers.filter(c => String(c.blockId) === blockId);
+    if (!blockCenters.length) continue;
+    const counts = new Map(blockCenters.map(c => [String(c._id), allocation.get(String(c._id)) || 0]));
+    for (const student of pending) {
+      const target = blockCenters.reduce((best, current) =>
+        counts.get(String(current._id)) < counts.get(String(best._id)) ? current : best
+      );
+      const id = String(target._id);
+      counts.set(id, counts.get(id) + 1);
+      allocation.set(id, counts.get(id));
+      addSchoolAllocation(student, target);
+    }
+  }
+
+  const rows = centers.map(center => ({
+    districtId: center.districtId,
+    district: center.districtName || "",
+    blockId: center.blockId,
+    block: center.blockName || "",
+    examinationCenterId: center._id,
+    examinationCenter: center.examinationCenter,
+    examType,
+    capacity: Number(center.examinationCenterCapacity || 0),
+    studentsAllocation: allocation.get(String(center._id)) || 0,
+  }));
+
+  const assignedTotal = rows.reduce((sum, row) => sum + row.studentsAllocation, 0);
+  if (students.length > assignedTotal) {
+    const blocksWithoutCenters = [...pendingByBlock.keys()].filter(blockId => !centers.some(c => String(c.blockId) === blockId));
+    if (blocksWithoutCenters.length) {
+      const missingBlocks = await Block.find({ _id: { $in: blocksWithoutCenters } }).populate("districtId", "districtName").lean();
+      const missingBlockMap = new Map(missingBlocks.map(block => [String(block._id), block]));
+      for (const blockId of blocksWithoutCenters) {
+        const block = missingBlockMap.get(blockId);
+        const count = (pendingByBlock.get(blockId) || []).length;
+        rows.push({
+          districtId: block?.districtId?._id || block?.districtId || null,
+          district: block?.districtId?.districtName || "",
+          blockId,
+          block: block?.blockName || "",
+          examinationCenterId: `unassigned-${blockId}`,
+          examinationCenter: "No active center available in this block",
+          examType,
+          capacity: 0,
+          studentsAllocation: count,
+          unassigned: true,
+        });
+      }
+    }
+  }
+
+  const schoolRows = [...schoolCenterAllocation.values()]
+    .map(({ _schoolKey, _centerId, _count, ...row }) => row)
+    .sort((a, b) => a.district.localeCompare(b.district) || a.block.localeCompare(b.block) ||
+      a.school.localeCompare(b.school) || a.centers.localeCompare(b.centers));
+
+  res.json(new ApiResponse(200, {
+    examType,
+    totalStudents: students.length,
+    totalCapacity: rows.reduce((sum, row) => sum + row.capacity, 0),
+    totalAllocated: rows.filter(row => !row.unassigned).reduce((sum, row) => sum + row.studentsAllocation, 0),
+    unassignedStudents: rows.filter(row => row.unassigned).reduce((sum, row) => sum + row.studentsAllocation, 0),
+    rows,
+    schoolRows,
+  }, "Allocation report fetched"));
+});

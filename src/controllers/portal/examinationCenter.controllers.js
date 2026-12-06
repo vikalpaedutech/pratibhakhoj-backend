@@ -8,6 +8,7 @@ import { BlockSchoolCenterPreference } from "../../models/portal/blockSchoolCent
 import { UserRegionAccess } from "../../models/portal/userRegionAccess.models.js";
 import { Role } from "../../models/portal/role.models.js";
 import { User } from "../../models/portal/user.models.js";
+import { Student } from "../../models/portal/student.models.js";
 import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
@@ -317,16 +318,31 @@ export const listBlockSchoolCenterPreferences = asyncHandler(async (req, res) =>
   const program = ["MB", "HS100"].includes(String(req.query.program || "").toUpperCase())
     ? String(req.query.program).toUpperCase()
     : "MB";
-  const [schools, centers, saved] = await Promise.all([
+  const [schools, centers, saved, registrationCounts] = await Promise.all([
     School.find({ blockId: block._id, isActive: true }).sort({ schoolName: 1 }).lean(),
     ExaminationCenter.find({ blockId: block._id, districtId: block.districtId, isActive: true, examType: program }).sort({ createdAt: 1 }).lean(),
     BlockSchoolCenterPreference.find({ blockId: block._id, program }).lean(),
+    Student.aggregate([
+      {
+        $match: {
+          isActive: true,
+          examinationLevel: 1,
+          examType: program,
+          districtId: block.districtId,
+          blockDistrictId: block._id,
+          schoolDistrictId: { $ne: null },
+        },
+      },
+      { $group: { _id: "$schoolDistrictId", count: { $sum: 1 } } },
+    ]),
   ]);
   const savedMap = new Map(saved.map(row => [String(row.schoolId), row]));
+  const registrationCountMap = new Map(registrationCounts.map(row => [String(row._id), row.count]));
   const rows = schools.map(school => {
     const pref = savedMap.get(String(school._id));
     return {
       ...school,
+      registrationCount: registrationCountMap.get(String(school._id)) || 0,
       preference1: pref?.preference1 || "",
       preference2: pref?.preference2 || "",
     };

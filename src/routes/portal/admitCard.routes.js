@@ -3,12 +3,13 @@ import { verifyJWT } from "../../middlewares/auth/auth.middlewares.js";
 import { requireAdmin } from "../../middlewares/auth/admin.middlewares.js";
 import {
   listSchedules, saveSchedule, updateSchedule, deleteSchedule, generateAdmitCards,
-  listAdmitCards, markAdmitCardDownloaded, exportRegions, deleteAdmitCard, bulkDeleteAdmitCards
+  listAdmitCards, markAdmitCardDownloaded, exportRegions, deleteAdmitCard, bulkDeleteAdmitCards, getAllocationReport
 } from "../../controllers/portal/admitCard.controllers.js";
 
 const router = Router();
 router.use(verifyJWT, requireAdmin);
 router.get("/schedules", listSchedules);
+router.get("/allocation-report", getAllocationReport);
 router.post("/schedules", saveSchedule);
 router.patch("/schedules/:id", updateSchedule);
 router.delete("/schedules/:id", deleteSchedule);
