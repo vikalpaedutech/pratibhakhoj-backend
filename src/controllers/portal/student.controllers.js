@@ -21,6 +21,7 @@ import { createL1AcknowledgementSlip } from "../acknowledgment-slips/L1Acknowled
 import { createZip } from "../../utils/zip.utils.js";
 import { hasEffectiveDashboardAccess, hasAllRegistrationAccess } from "../../services/portal/dashboardAccess.services.js";
 import { assertRegistrationOpen } from "./examController.controllers.js";
+import { buildHs100AdmitCardPdf } from "./admitCard.controllers.js";
 
 const examConfig = {
   MB: { name: "Mission Buniyaad", classOfStudent: 8 },
@@ -1987,6 +1988,66 @@ export const bulkDownloadAcknowledgements = asyncHandler(async (req, res) => {
   const zip = createZip(files);
   res.setHeader("Content-Type", "application/zip");
   res.setHeader("Content-Disposition", 'attachment; filename="student_acknowledgements.zip"');
+  res.setHeader("Content-Length", String(zip.length));
+  res.send(zip);
+});
+
+
+export const bulkDownloadHs100AdmitCards = asyncHandler(async (req, res) => {
+  req.setTimeout(0); res.setTimeout(0);
+  const ids = Array.isArray(req.body?.studentIds) ? req.body.studentIds.map(String).filter(Boolean) : [];
+  const allRegistrations = req.body?.allRegistrations === true;
+  if (!ids.length) throw new ApiError(400, "Select at least one student");
+  if (ids.length > 100) throw new ApiError(400, "You can download a maximum of 100 admit cards at once");
+  if (allRegistrations) await requireAllRegistrationDashboardAccess(req, "HS100");
+
+  const validIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const filter = {
+    _id: { $in: validIds },
+    examType: "HS100",
+    isActive: true,
+    ...(allRegistrations ? {} : { isRegisteredBy: req.user._id }),
+  };
+  if (!allRegistrations) {
+    const regionFilter = await regionStudentFilter(req.user._id);
+    if (regionFilter._id === null) throw new ApiError(403, "You do not have access to the selected students' region");
+    if (regionFilter.$or) filter.$and = [{ $or: regionFilter.$or }];
+  }
+
+  const students = await Student.find(filter)
+    .populate("districtId", "districtName")
+    .populate("blockDistrictId", "blockName")
+    .populate("schoolDistrictId", "schoolName")
+    .lean();
+  if (!students.length) throw new ApiError(404, "No selected Haryana Super 100 registrations were found");
+  if (students.length !== validIds.length) {
+    throw new ApiError(403, "One or more selected registrations are not available under your access");
+  }
+
+  const studentIds = students.map((student) => student._id);
+  const cards = await AdmitCard.find({
+    studentId: { $in: studentIds },
+    examType: "HS100",
+    examinationLevel: "L1",
+  }).populate("L1ExaminationCenter", "examinationCenter examinationCenterCode").lean();
+  const cardByStudent = new Map(cards.map((card) => [String(card.studentId), card]));
+  const missing = students.filter((student) => !cardByStudent.has(String(student._id)));
+  if (missing.length) {
+    const srns = missing.slice(0, 10).map((student) => student.studentSrn).join(", ");
+    throw new ApiError(404, `L1 admit card has not been generated for: ${srns}${missing.length > 10 ? "…" : ""}`);
+  }
+
+  const files = [];
+  for (const student of students) {
+    const card = cardByStudent.get(String(student._id));
+    const pdf = await buildHs100AdmitCardPdf(student, card);
+    files.push({ name: `${student.studentSrn}_hs100_l1admitcard.pdf`, data: pdf });
+    await AdmitCard.updateOne({ _id: card._id }, { $set: { L1AdmitCardDownloaded: true } });
+  }
+
+  const zip = createZip(files);
+  res.setHeader("Content-Type", "application/zip");
+  res.setHeader("Content-Disposition", 'attachment; filename="HS100_L1_Admit_Cards.zip"');
   res.setHeader("Content-Length", String(zip.length));
   res.send(zip);
 });

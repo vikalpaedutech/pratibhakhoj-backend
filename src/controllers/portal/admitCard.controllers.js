@@ -488,7 +488,7 @@ export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
   }, "Admit card found"));
 });
 
-const buildHs100AdmitCardPdf = async (student, card) => {
+export const buildHs100AdmitCardPdf = async (student, card) => {
   // Match the acknowledgement-slip PDF-lib workflow: load the original static
   // PDF and draw only dynamic fields over it. Logos, watermark, instructions,
   // border, signature and stamp remain untouched.

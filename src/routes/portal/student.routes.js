@@ -21,6 +21,7 @@ import {
   generateBulkTemplate,
   bulkRegisterStudents,
   bulkDownloadAcknowledgements,
+  bulkDownloadHs100AdmitCards,
   publicLevel1DistrictBlockDashboard,
   publicLevel1BlockSchoolDashboard,
   publicLevel1SchoolDashboard,
@@ -115,6 +116,7 @@ router.patch("/:id/verification", verifyJWT, verifyStudent);
 
 router.post("/bulk/template", verifyJWT, generateBulkTemplate);
 router.post("/bulk/acknowledgements", verifyJWT, bulkDownloadAcknowledgements);
+router.post("/bulk/admit-cards", verifyJWT, bulkDownloadHs100AdmitCards);
 router.post("/bulk", verifyJWT, bulkUpload.single("file"), bulkRegisterStudents);
 
 export default router;

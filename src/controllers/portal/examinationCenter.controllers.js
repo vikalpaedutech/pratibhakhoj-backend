@@ -5,6 +5,7 @@ import { District } from "../../models/portal/district.models.js";
 import { Block } from "../../models/portal/block.models.js";
 import { School } from "../../models/portal/school.models.js";
 import { BlockCenterRequirement } from "../../models/portal/blockCenterRequirement.models.js";
+import { SchoolCenterPreferenceSettings } from "../../models/portal/schoolCenterPreferenceSettings.models.js";
 import { BlockSchoolCenterPreference } from "../../models/portal/blockSchoolCenterPreference.models.js";
 import { UserRegionAccess } from "../../models/portal/userRegionAccess.models.js";
 import { Role } from "../../models/portal/role.models.js";
@@ -14,6 +15,15 @@ import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 
+
+const assertPreferenceProgramOpen = async (req, examType) => {
+  const program = String(examType || "MB").toUpperCase();
+  const settings = await SchoolCenterPreferenceSettings.findOne({ key: "global" }).lean();
+  const isOpen = program === "HS100" ? settings?.hs100PreferenceOpen !== false : settings?.mbPreferenceOpen !== false;
+  if (isOpen) return;
+  const role = await Role.findById(req.user.roleId).select("code").lean();
+  if (role?.code !== "ADMIN") throw new ApiError(403, `${program} School Preference is currently closed by administrator.`);
+};
 
 const assertDistrictRegionAccess = async (req, districtId) => {
   const role = await Role.findById(req.user.roleId).select("code").lean();
@@ -213,6 +223,28 @@ export const saveSchoolPreferences = asyncHandler(async (req, res) => {
 });
 
 
+
+export const getSchoolCenterPreferenceSettings = asyncHandler(async (_req, res) => {
+  const settings = await SchoolCenterPreferenceSettings.findOne({ key: "global" }).lean();
+  res.json(new ApiResponse(200, {
+    mbPreferenceOpen: settings?.mbPreferenceOpen !== false,
+    hs100PreferenceOpen: settings?.hs100PreferenceOpen !== false,
+  }, "School center preference settings fetched"));
+});
+
+export const updateSchoolCenterPreferenceSettings = asyncHandler(async (req, res) => {
+  const { mbPreferenceOpen, hs100PreferenceOpen } = req.body || {};
+  if (typeof mbPreferenceOpen !== "boolean" || typeof hs100PreferenceOpen !== "boolean") {
+    throw new ApiError(400, "Both preference status values must be boolean");
+  }
+  const settings = await SchoolCenterPreferenceSettings.findOneAndUpdate(
+    { key: "global" },
+    { $set: { mbPreferenceOpen, hs100PreferenceOpen, updatedBy: req.user._id } },
+    { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+  ).lean();
+  res.json(new ApiResponse(200, { mbPreferenceOpen: settings.mbPreferenceOpen, hs100PreferenceOpen: settings.hs100PreferenceOpen }, "School center preference settings updated"));
+});
+
 export const listBlockCenterRequirements = asyncHandler(async (req, res) => {
   // Query parameters must contain the district's MongoDB ID, never a
   // populated district object (which becomes "[object Object]" in a URL).
@@ -254,14 +286,24 @@ export const saveBlockCenterRequirement = asyncHandler(async (req, res) => {
   const block = await Block.findOne({ _id: req.params.blockId, isActive: true }).populate("districtId", "districtName").lean();
   if (!block) throw new ApiError(404, "Block not found");
   await assertDistrictRegionAccess(req, block.districtId?._id || block.districtId);
+  const [preferenceSettings, existingRequirement] = await Promise.all([
+    SchoolCenterPreferenceSettings.findOne({ key: "global" }).lean(),
+    BlockCenterRequirement.findOne({ blockId: block._id }).lean(),
+  ]);
+  const mbOpen = preferenceSettings?.mbPreferenceOpen !== false;
+  const hs100Open = preferenceSettings?.hs100PreferenceOpen !== false;
   const values = {
-    expectedRegistrationsMB: Number(req.body.expectedRegistrationsMB),
-    centersRequiredMB: Number(req.body.centersRequiredMB),
-    expectedRegistrationsHS100: Number(req.body.expectedRegistrationsHS100),
-    centersRequiredHS100: Number(req.body.centersRequiredHS100),
+    expectedRegistrationsMB: mbOpen ? Number(req.body.expectedRegistrationsMB) : (existingRequirement?.expectedRegistrationsMB ?? 0),
+    centersRequiredMB: mbOpen ? Number(req.body.centersRequiredMB) : (existingRequirement?.centersRequiredMB ?? 0),
+    expectedRegistrationsHS100: hs100Open ? Number(req.body.expectedRegistrationsHS100) : (existingRequirement?.expectedRegistrationsHS100 ?? 0),
+    centersRequiredHS100: hs100Open ? Number(req.body.centersRequiredHS100) : (existingRequirement?.centersRequiredHS100 ?? 0),
   };
-  if (Object.values(values).some(v => !Number.isInteger(v) || v < 0)) {
-    throw new ApiError(400, "All program-wise values must be valid non-negative whole numbers");
+  const valuesToValidate = [
+    ...(mbOpen ? [values.expectedRegistrationsMB, values.centersRequiredMB] : []),
+    ...(hs100Open ? [values.expectedRegistrationsHS100, values.centersRequiredHS100] : []),
+  ];
+  if (valuesToValidate.some(v => !Number.isInteger(v) || v < 0)) {
+    throw new ApiError(400, "Open program-wise values must be valid non-negative whole numbers");
   }
   const row = await BlockCenterRequirement.findOneAndUpdate(
     { blockId: block._id },
@@ -361,6 +403,7 @@ export const createBlockExaminationCenter = asyncHandler(async (req, res) => {
   const requirement = await BlockCenterRequirement.findOne({ blockId: block._id }).lean();
   if (!requirement) throw new ApiError(400, "Submit block details before creating center preferences");
   const program = ["MB", "HS100"].includes(String(req.body.examType || "").toUpperCase()) ? String(req.body.examType).toUpperCase() : "MB";
+  await assertPreferenceProgramOpen(req, program);
   const requiredCenters = program === "HS100" ? Number(requirement.centersRequiredHS100 ?? requirement.totalCentersRequired ?? 0) : Number(requirement.centersRequiredMB ?? requirement.totalCentersRequired ?? 0);
   const payload = await centerPayload({ ...req.body, examType: program, districtId: block.districtId._id, blockId: block._id });
   const currentCenters = await ExaminationCenter.countDocuments({ blockId: block._id, isActive: true, examType: program });
@@ -384,7 +427,8 @@ export const updateBlockExaminationCenter = asyncHandler(async (req, res) => {
   if (!center) throw new ApiError(404, "Examination center not found");
   const block = await Block.findById(center.blockId).populate("districtId", "districtName").lean();
   await assertDistrictRegionAccess(req, block.districtId?._id || block.districtId);
-  const payload = await centerPayload({ ...req.body, districtId: block.districtId._id, blockId: block._id });
+  await assertPreferenceProgramOpen(req, center.examType);
+  const payload = await centerPayload({ ...req.body, examType: center.examType, districtId: block.districtId._id, blockId: block._id });
   const schoolRows = await normalizeCenterSchools(block._id, req.body.schools || []);
   const updated = await ExaminationCenter.findByIdAndUpdate(center._id, { $set: payload }, { new: true, runValidators: true });
   await SchoolPreference.deleteMany({ examinationCenter: center._id });
@@ -414,6 +458,7 @@ export const listBlockSchoolCenterPreferences = asyncHandler(async (req, res) =>
   const program = ["MB", "HS100"].includes(String(req.query.program || "").toUpperCase())
     ? String(req.query.program).toUpperCase()
     : "MB";
+  await assertPreferenceProgramOpen(req, program);
   const [schools, centers, saved, registrationCounts] = await Promise.all([
     School.find({ blockId: block._id, isActive: true }).sort({ schoolName: 1 }).lean(),
     ExaminationCenter.find({ blockId: block._id, districtId: block.districtId, isActive: true, examType: program }).sort({ createdAt: 1 }).lean(),
@@ -452,6 +497,7 @@ export const saveBlockSchoolCenterPreference = asyncHandler(async (req, res) => 
   const program = ["MB", "HS100"].includes(String(req.body.program || "").toUpperCase())
     ? String(req.body.program).toUpperCase()
     : "MB";
+  await assertPreferenceProgramOpen(req, program);
   const block = await Block.findOne({ _id: req.params.blockId, isActive: true }).lean();
   if (!block) throw new ApiError(404, "Block not found");
   await assertDistrictRegionAccess(req, block.districtId);

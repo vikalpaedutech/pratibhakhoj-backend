@@ -10,12 +10,15 @@ import {
   createBlockExaminationCenter, getCenterSchoolPreferences, updateBlockExaminationCenter,
   listBlockSchoolCenterPreferences, saveBlockSchoolCenterPreference, removeBlockExaminationCenter,
   getSchoolPreferenceDashboardReport, initiateCenterSequence,
+  getSchoolCenterPreferenceSettings, updateSchoolCenterPreferenceSettings,
 } from "../../controllers/portal/examinationCenter.controllers.js";
 
 const router = Router();
 router.use(verifyJWT);
 router.get("/", requirePermission("SCHOOL_CENTER_PREFERENCE"), listExaminationCenters);
 router.post("/initiate-sequence", requireAdmin, initiateCenterSequence);
+router.get("/preference-settings", requirePermission("SCHOOL_CENTER_PREFERENCE"), getSchoolCenterPreferenceSettings);
+router.put("/preference-settings", requireAdmin, updateSchoolCenterPreferenceSettings);
 router.get("/requirements", requirePermission("SCHOOL_CENTER_PREFERENCE"), listBlockCenterRequirements);
 router.get("/school-preference-dashboard/report", requirePermission("SCHOOL_CENTER_PREFERENCE"), getSchoolPreferenceDashboardReport);
 router.get("/allocation-dashboard", requirePermission("CENTER_ALLOCATION_DASH"), getAllocationReport);
