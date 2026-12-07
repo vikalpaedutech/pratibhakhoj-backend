@@ -2,6 +2,7 @@ import { Router } from "express";
 import { verifyJWT } from "../../middlewares/auth/auth.middlewares.js";
 import { requireAdmin } from "../../middlewares/auth/admin.middlewares.js";
 import { requirePermission } from "../../middlewares/auth/permission.middlewares.js";
+import { getAllocationReport } from "../../controllers/portal/admitCard.controllers.js";
 import {
   listExaminationCenters, createExaminationCenter, bulkCreateExaminationCenters,
   updateExaminationCenter, disableExaminationCenter, listSchoolPreferences, saveSchoolPreferences,
@@ -16,6 +17,7 @@ router.use(verifyJWT);
 router.get("/", requirePermission("SCHOOL_CENTER_PREFERENCE"), listExaminationCenters);
 router.get("/requirements", requirePermission("SCHOOL_CENTER_PREFERENCE"), listBlockCenterRequirements);
 router.get("/school-preference-dashboard/report", requirePermission("SCHOOL_CENTER_PREFERENCE"), getSchoolPreferenceDashboardReport);
+router.get("/allocation-dashboard", requirePermission("CENTER_ALLOCATION_DASH"), getAllocationReport);
 router.put("/blocks/:blockId/requirements", requirePermission("SCHOOL_CENTER_PREFERENCE"), saveBlockCenterRequirement);
 router.get("/blocks/:blockId/centers", requirePermission("SCHOOL_CENTER_PREFERENCE"), listBlockExaminationCenters);
 router.get("/blocks/:blockId/schools", requirePermission("SCHOOL_CENTER_PREFERENCE"), listBlockSchoolCenterPreferences);

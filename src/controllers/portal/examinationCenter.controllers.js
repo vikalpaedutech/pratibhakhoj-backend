@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { ExaminationCenter } from "../../models/portal/examinationCenter.models.js";
 import { SchoolPreference } from "../../models/portal/schoolPreference.models.js";
 import { District } from "../../models/portal/district.models.js";
@@ -169,10 +170,17 @@ export const listBlockCenterRequirements = asyncHandler(async (req, res) => {
   const blocks = await Block.find({ districtId, isActive: true }).sort({ blockName: 1 }).lean();
   const requirements = await BlockCenterRequirement.find({ districtId }).lean();
   const byBlock = new Map(requirements.map((r) => [String(r.blockId), r]));
+  const registrationCounts = await Student.aggregate([
+    { $match: { blockDistrictId: { $in: blocks.map((b) => b._id) }, isActive: true, examType: { $in: ["MB", "HS100"] } } },
+    { $group: { _id: { blockId: "$blockDistrictId", examType: "$examType" }, count: { $sum: 1 } } },
+  ]);
+  const registrationCountMap = new Map(registrationCounts.map((row) => [`${row._id.blockId}|${row._id.examType}`, row.count]));
   const rows = await Promise.all(blocks.map(async (block) => {
     const requirement = byBlock.get(String(block._id));
     return {
       blockId: block._id, blockName: block.blockName, districtId,
+      registrationCountMB: registrationCountMap.get(`${block._id}|MB`) || 0,
+      registrationCountHS100: registrationCountMap.get(`${block._id}|HS100`) || 0,
       expectedRegistrationsMB: requirement?.expectedRegistrationsMB ?? "",
       centersRequiredMB: requirement?.centersRequiredMB ?? "",
       expectedRegistrationsHS100: requirement?.expectedRegistrationsHS100 ?? "",
@@ -230,7 +238,41 @@ export const listBlockExaminationCenters = asyncHandler(async (req, res) => {
     { $project: { count: { $size: "$schools" } } },
   ]);
   const preferenceCountMap = new Map(preferenceCounts.map(x => [String(x._id), x.count]));
-  res.json(new ApiResponse(200, rows.map((r) => ({ ...r, totalPreferredSchools: Math.max(countMap.get(String(r._id)) || 0, preferenceCountMap.get(String(r._id)) || 0) })), "Block examination centers fetched"));
+
+  // Count actual registrations from schools whose saved preference points to each center.
+  // The same school may have students in different exam programs, so counts are program-specific.
+  const directPreferences = rows.length ? await SchoolPreference.find({ examinationCenter: { $in: rows.map((r) => r._id) } }).select("schoolId examinationCenter").lean() : [];
+  const blockPreferences = rows.length ? await BlockSchoolCenterPreference.find({ $or: [
+    { preference1: { $in: rows.map((r) => r._id) } },
+    { preference2: { $in: rows.map((r) => r._id) } },
+    { otherBlockPreference: { $in: rows.map((r) => r._id) } },
+  ] }).select("schoolId preference1 preference2 otherBlockPreference").lean() : [];
+  const centerSchoolIds = new Map(rows.map((r) => [String(r._id), new Set()]));
+  for (const pref of directPreferences) {
+    if (pref.schoolId) centerSchoolIds.get(String(pref.examinationCenter))?.add(String(pref.schoolId));
+  }
+  for (const pref of blockPreferences) {
+    if (!pref.schoolId) continue;
+    for (const centerId of [pref.preference1, pref.preference2, pref.otherBlockPreference].filter(Boolean).map(String)) {
+      centerSchoolIds.get(centerId)?.add(String(pref.schoolId));
+    }
+  }
+  const allPreferredSchoolIds = [...new Set([...centerSchoolIds.values()].flatMap((set) => [...set]))].filter((id) => /^[a-f\d]{24}$/i.test(id));
+  const studentCounts = allPreferredSchoolIds.length ? await Student.aggregate([
+    { $match: { schoolDistrictId: { $in: allPreferredSchoolIds.map((id) => new mongoose.Types.ObjectId(id)) }, isActive: true, examType: { $in: ["MB", "HS100"] } } },
+    { $group: { _id: { schoolId: "$schoolDistrictId", examType: "$examType" }, count: { $sum: 1 } } },
+  ]) : [];
+  const schoolRegistrationMap = new Map(studentCounts.map((row) => [`${row._id.schoolId}|${row._id.examType}`, row.count]));
+  res.json(new ApiResponse(200, rows.map((r) => {
+    const preferredSchoolIds = centerSchoolIds.get(String(r._id)) || new Set();
+    const preferredStudentCount = [...preferredSchoolIds].reduce((sum, schoolId) => sum + (schoolRegistrationMap.get(`${schoolId}|${String(r.examType || "").toUpperCase()}`) || 0), 0);
+    const capacityWithClearance = Number(r.examinationCenterCapacity || 0) + 50;
+    return { ...r,
+      totalPreferredSchools: Math.max(countMap.get(String(r._id)) || 0, preferenceCountMap.get(String(r._id)) || 0),
+      preferredStudentCount, capacityWithClearance,
+      isOvershooting: preferredStudentCount > capacityWithClearance,
+    };
+  }), "Block examination centers fetched"));
 });
 
 const normalizeCenterSchools = async (blockId, schools = []) => {

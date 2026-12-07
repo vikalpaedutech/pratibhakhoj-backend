@@ -170,6 +170,13 @@ export const seedPermissions = async () => {
       description: "Allows authorised users to view the school preference dashboard and detailed reports.",
       isActive: true,
     },
+    {
+      code: "CENTER_ALLOCATION_DASH",
+      name: "Center Allocation Dash",
+      module: "Examination Management",
+      description: "Allows authorised users to view and export the center-wise allocation report with capacity differences and filters.",
+      isActive: true,
+    },
     ...[
       ["OFFICIAL_HOME", "Official Dashboard", "Dashboard", "Show the official home dashboard."],
       ["OFFICIAL_MB_REGISTRATIONS", "Mission Buniyaad Registrations", "Registration", "Access Mission Buniyaad registration."],

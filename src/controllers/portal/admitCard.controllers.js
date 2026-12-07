@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import XLSX from "xlsx";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import fs from "fs/promises";
 import path from "path";
@@ -61,19 +61,129 @@ const blockCode = (block) => {
   if (!numeric || numeric > 999) throw new Error(`Block code for ${block?.blockName || "selected block"} must have a numeric blockId between 001 and 999`);
   return String(numeric).padStart(3, "0");
 };
-const resolveCenter = async (student) => {
-  const schoolId = student.schoolDistrictId;
-  let centerId = null;
-  if (schoolId) {
-    const pref = await SchoolPreference.findOne({ schoolId }).sort({ updatedAt: -1 }).lean();
-    if (pref?.examinationCenter) centerId = pref.examinationCenter;
-    if (!centerId) {
-      const blockPref = await BlockSchoolCenterPreference.findOne({ schoolId, program: student.examType }).lean();
-      centerId = blockPref?.preference1 || blockPref?.preference2 || blockPref?.otherBlockPreference || null;
+// Build the same capacity-aware allocation plan used by the "Revised Allocation"
+// worksheet. The plan is calculated over the complete eligible student set for the
+// selected generation scope before any admit-card records are created or updated.
+const buildRevisedAllocationPlan = (students, centers, schoolPrefs, blockPrefs) => {
+  const centerById = new Map(centers.map(center => [String(center._id), center]));
+  const schoolCenter = new Map();
+  for (const pref of schoolPrefs) {
+    const key = String(pref.schoolId);
+    if (!schoolCenter.has(key) && pref.examinationCenter) {
+      schoolCenter.set(key, String(pref.examinationCenter));
     }
   }
-  if (!centerId) return null;
-  return ExaminationCenter.findOne({ _id: centerId, isActive: true }).lean();
+  const blockCenter = new Map();
+  for (const pref of blockPrefs) {
+    const key = String(pref.schoolId);
+    const id = pref.preference1 || pref.preference2 || pref.otherBlockPreference;
+    if (id) blockCenter.set(key, String(id));
+  }
+
+  const allocationRows = new Map();
+  const centersByBlock = new Map();
+  for (const center of centers) {
+    const centerId = String(center._id);
+    const blockId = String(center.blockId || '');
+    allocationRows.set(centerId, {
+      grandTotal: 0,
+      capacityWithExtraClearance: Number(center.examinationCenterCapacity || 0) + 50,
+    });
+    if (!centersByBlock.has(blockId)) centersByBlock.set(blockId, []);
+    centersByBlock.get(blockId).push(center);
+  }
+
+  const preferredByBlock = new Map();
+  const nonPreferredByBlock = new Map();
+  for (const student of students) {
+    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : '';
+    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
+    const blockId = String(student.blockDistrictId || '');
+    if (preferredId && centerById.has(preferredId)) {
+      if (!preferredByBlock.has(blockId)) preferredByBlock.set(blockId, []);
+      preferredByBlock.get(blockId).push({ student, preferredId, schoolKey });
+    } else {
+      if (!nonPreferredByBlock.has(blockId)) nonPreferredByBlock.set(blockId, []);
+      nonPreferredByBlock.get(blockId).push(student);
+    }
+  }
+
+  const studentCenter = new Map();
+  const chooseCenter = (blockCenters, { excludeId = '', respectClearance = true } = {}) => {
+    const candidates = blockCenters
+      .filter(center => !excludeId || String(center._id) !== excludeId)
+      .filter(center => !respectClearance ||
+        allocationRows.get(String(center._id)).grandTotal <
+          allocationRows.get(String(center._id)).capacityWithExtraClearance);
+    if (!candidates.length) return null;
+    return candidates.reduce((best, current) =>
+      allocationRows.get(String(current._id)).grandTotal <
+        allocationRows.get(String(best._id)).grandTotal ? current : best
+    );
+  };
+  const assign = (student, center) => {
+    if (!center) return;
+    const centerId = String(center._id);
+    allocationRows.get(centerId).grandTotal += 1;
+    studentCenter.set(String(student._id), centerId);
+  };
+
+  const blockIds = new Set([...preferredByBlock.keys(), ...nonPreferredByBlock.keys()]);
+  for (const blockId of blockIds) {
+    const blockCenters = centersByBlock.get(blockId) || [];
+    if (!blockCenters.length) continue;
+
+    // Larger preferred schools get priority at their requested center.
+    const preferredGroups = new Map();
+    for (const entry of preferredByBlock.get(blockId) || []) {
+      const key = `${entry.preferredId}|${entry.schoolKey}`;
+      if (!preferredGroups.has(key)) preferredGroups.set(key, {
+        preferredId: entry.preferredId, schoolKey: entry.schoolKey, students: [],
+      });
+      preferredGroups.get(key).students.push(entry.student);
+    }
+    const orderedGroups = [...preferredGroups.values()].sort((a, b) =>
+      b.students.length - a.students.length || a.schoolKey.localeCompare(b.schoolKey)
+    );
+
+    const overflowPreferred = [];
+    for (const group of orderedGroups) {
+      const preferredCenter = centerById.get(group.preferredId);
+      const preferredRow = allocationRows.get(group.preferredId);
+      for (const student of group.students) {
+        if (preferredRow && preferredRow.grandTotal < preferredRow.capacityWithExtraClearance) {
+          assign(student, preferredCenter);
+        } else {
+          overflowPreferred.push({ preferredId: group.preferredId, student });
+        }
+      }
+    }
+
+    // Overflow from a preferred center can move only to another center in the
+    // student's own block, first using that center's additional 50-seat clearance.
+    const stillWaiting = [];
+    for (const entry of overflowPreferred) {
+      const target = chooseCenter(blockCenters, { excludeId: entry.preferredId, respectClearance: true });
+      if (target) assign(entry.student, target);
+      else stillWaiting.push(entry);
+    }
+
+    // If all block clearances are exhausted, balance remaining preferred students
+    // across every center in that same block.
+    for (const entry of stillWaiting) {
+      const target = chooseCenter(blockCenters, { respectClearance: false });
+      if (target) assign(entry.student, target);
+    }
+
+    // Non-preferred students are allocated only after preferred students.
+    for (const student of nonPreferredByBlock.get(blockId) || []) {
+      const target = chooseCenter(blockCenters, { respectClearance: true }) ||
+        chooseCenter(blockCenters, { respectClearance: false });
+      if (target) assign(student, target);
+    }
+  }
+
+  return studentCenter;
 };
 
 export const generateAdmitCards = asyncHandler(async (req, res) => {
@@ -83,39 +193,91 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
   if (districtId !== "ALL" && !mongoose.isValidObjectId(districtId)) throw new ApiError(400, "Invalid district");
   if (blockId !== "ALL" && !mongoose.isValidObjectId(blockId)) throw new ApiError(400, "Invalid block");
 
-  const levelNo = Number(examinationLevel.slice(1));
   const scheduleQuery = { examType, examinationLevel, isActive: true };
   if (districtId !== "ALL") scheduleQuery.districtId = districtId;
   const schedules = await ExaminationSchedule.find(scheduleQuery).lean();
   if (!schedules.length) throw new ApiError(400, "No active examination schedule found for the selected scope");
+  const scheduleByDistrict = new Map(schedules.map(schedule => [String(schedule.districtId), schedule]));
 
-  const scheduleByDistrict = new Map(schedules.map(s => [String(s.districtId), s]));
   const studentQuery = { examType, isVerified: true, verificationStatus: "Verified", isActive: true };
   if (districtId !== "ALL") studentQuery.districtId = districtId;
   if (blockId !== "ALL") studentQuery.blockDistrictId = blockId;
-  const students = await Student.find(studentQuery).select("_id districtId blockDistrictId schoolDistrictId examType").sort({ districtId: 1, blockDistrictId: 1, _id: 1 }).lean();
-  let created = 0, skipped = 0;
-  const counters = new Map();
+  const students = await Student.find(studentQuery)
+    .select("_id districtId blockDistrictId schoolDistrictId examType")
+    .sort({ districtId: 1, blockDistrictId: 1, _id: 1 }).lean();
 
+  if (!students.length) {
+    return res.json(new ApiResponse(200, {
+      totalVerifiedStudents: 0, created: 0, updated: 0, skipped: 0,
+    }, "No verified students found for the selected scope"));
+  }
+
+  // Load the same active centers and preference sources used by the Revised
+  // Allocation worksheet. Calculate across the selected scope before writing cards.
+  const schoolIds = [...new Set(students.map(student => student.schoolDistrictId).filter(Boolean).map(String))];
+  const [centers, schoolPrefs, blockPrefs] = await Promise.all([
+    ExaminationCenter.find({ isActive: true, examType })
+      .sort({ districtName: 1, blockName: 1, examinationCenter: 1 }).lean(),
+    schoolIds.length
+      ? SchoolPreference.find({ schoolId: { $in: schoolIds } }).sort({ updatedAt: -1 }).lean()
+      : [],
+    schoolIds.length
+      ? BlockSchoolCenterPreference.find({ schoolId: { $in: schoolIds }, program: examType }).lean()
+      : [],
+  ]);
+  const assignedCenterByStudent = buildRevisedAllocationPlan(students, centers, schoolPrefs, blockPrefs);
+  const centerById = new Map(centers.map(center => [String(center._id), center]));
+
+  const studentIds = students.map(student => student._id);
+  const existingCards = await AdmitCard.find({
+    studentId: { $in: studentIds }, examType, examinationLevel,
+  }).lean();
+  const existingByStudent = new Map(existingCards.map(card => [String(card.studentId), card]));
+
+  let created = 0, updated = 0, skipped = 0;
+  const counters = new Map();
   for (const student of students) {
     const schedule = scheduleByDistrict.get(String(student.districtId));
-    if (!schedule) { skipped++; continue; }
-    const existing = await AdmitCard.findOne({ studentId: student._id, examType, examinationLevel }).lean();
-    if (existing) { skipped++; continue; }
-    const [district, block, center] = await Promise.all([
+    const assignedCenterId = assignedCenterByStudent.get(String(student._id));
+    const center = assignedCenterId ? centerById.get(assignedCenterId) : null;
+    if (!schedule || !center || !student.districtId || !student.blockDistrictId) {
+      skipped++;
+      continue;
+    }
+
+    const existing = existingByStudent.get(String(student._id));
+    if (existing) {
+      const centerChanged = String(existing.L1ExaminationCenter) !== String(center._id);
+      const dateChanged = new Date(existing.L1ExaminationDate).getTime() !== new Date(schedule.examDate).getTime();
+      if (centerChanged || dateChanged) {
+        await AdmitCard.updateOne({ _id: existing._id }, { $set: {
+          L1ExaminationDistrict: student.districtId,
+          L1ExaminationBlock: student.blockDistrictId,
+          L1ExaminationCenter: center._id,
+          L1ExaminationDate: schedule.examDate,
+          // A previously downloaded card must be downloaded again if its venue/date changes.
+          ...(centerChanged || dateChanged ? { L1AdmitCardDownloaded: false } : {}),
+        } });
+        updated++;
+      } else {
+        skipped++;
+      }
+      continue;
+    }
+
+    const [district, block] = await Promise.all([
       District.findById(student.districtId).lean(),
       Block.findById(student.blockDistrictId).lean(),
-      resolveCenter(student),
     ]);
-    if (!district || !block || !center) { skipped++; continue; }
-    if (String(center.districtId) !== String(district._id) && !center.blockId) { skipped++; continue; }
+    if (!district || !block) { skipped++; continue; }
 
     const code = blockCode(block);
     const session = String(new Date(schedule.examDate).getFullYear()).slice(-2);
     const counterKey = `${session}-${code}`;
     if (!counters.has(counterKey)) {
       const prefix = `${session}${code}`;
-      const last = await AdmitCard.findOne({ l1RollNumber: new RegExp(`^${prefix}\\d{4}$`) }).sort({ l1RollNumber: -1 }).select("l1RollNumber").lean();
+      const last = await AdmitCard.findOne({ l1RollNumber: new RegExp(`^${prefix}\\d{4}$`) })
+        .sort({ l1RollNumber: -1 }).select("l1RollNumber").lean();
       counters.set(counterKey, last ? Number(last.l1RollNumber.slice(-4)) : 0);
     }
     const next = counters.get(counterKey) + 1;
@@ -132,7 +294,10 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     });
     created++;
   }
-  res.json(new ApiResponse(200, { totalVerifiedStudents: students.length, created, skipped }, "Admit card generation completed"));
+
+  res.json(new ApiResponse(200, {
+    totalVerifiedStudents: students.length, created, updated, skipped,
+  }, "Admit card generation completed using revised allocation"));
 });
 
 export const listAdmitCards = asyncHandler(async (req, res) => {
@@ -154,6 +319,65 @@ export const listAdmitCards = asyncHandler(async (req, res) => {
   const schoolMap = new Map(schools.map(s => [String(s._id), s.schoolName]));
   rows = rows.map(row => ({ ...row, studentId: row.studentId ? { ...row.studentId, schoolName: schoolMap.get(String(row.studentId.schoolDistrictId)) || "" } : null }));
   res.json(new ApiResponse(200, rows, "Admit cards fetched"));
+});
+
+
+// Export only students who already have an admit-card allocation/roll number.
+// The filters intentionally mirror the generated-admit-card listing.
+export const exportGeneratedAdmitCards = asyncHandler(async (req, res) => {
+  const query = {};
+  if (req.query.examType && ["MB", "HS100"].includes(req.query.examType)) query.examType = req.query.examType;
+  if (req.query.districtId && mongoose.isValidObjectId(req.query.districtId)) query.L1ExaminationDistrict = req.query.districtId;
+  if (req.query.blockId && mongoose.isValidObjectId(req.query.blockId)) query.L1ExaminationBlock = req.query.blockId;
+
+  let cards = await AdmitCard.find(query)
+    .populate({
+      path: "studentId",
+      select: "studentSrn districtId blockDistrictId schoolDistrictId",
+      populate: [
+        { path: "districtId", select: "districtName" },
+        { path: "blockDistrictId", select: "blockName" },
+        { path: "schoolDistrictId", select: "schoolName" },
+      ],
+    })
+    .populate("L1ExaminationCenter", "examinationCenter districtName blockName")
+    .sort({ createdAt: 1 })
+    .lean();
+
+  if (req.query.schoolId && mongoose.isValidObjectId(req.query.schoolId)) {
+    cards = cards.filter(card => String(card.studentId?.schoolDistrictId?._id || "") === String(req.query.schoolId));
+  }
+
+  const headers = [
+    "srn", "rollnumber", "district", "block", "school", "exam center",
+    "examcenterdistrict", "examcenterblock", "examtype", "examinationlevel", "exam date",
+  ];
+  const rows = cards.map(card => [
+    card.studentId?.studentSrn || "",
+    card.l1RollNumber || "",
+    card.studentId?.districtId?.districtName || "",
+    card.studentId?.blockDistrictId?.blockName || "",
+    card.studentId?.schoolDistrictId?.schoolName || "",
+    card.L1ExaminationCenter?.examinationCenter || "",
+    card.L1ExaminationCenter?.districtName || "",
+    card.L1ExaminationCenter?.blockName || "",
+    card.examType || "",
+    card.examinationLevel || "",
+    card.L1ExaminationDate ? new Date(card.L1ExaminationDate).toLocaleDateString("en-GB", { timeZone: "Asia/Kolkata" }) : "",
+  ]);
+
+  const workbook = XLSX.utils.book_new();
+  const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+  worksheet["!cols"] = headers.map((header, index) => ({
+    wch: Math.max(header.length + 2, ...rows.slice(0, 500).map(row => String(row[index] ?? "").length + 2), 12),
+  }));
+  worksheet["!autofilter"] = { ref: `A1:K${Math.max(rows.length + 1, 1)}` };
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Generated Admit Cards");
+  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", 'attachment; filename="generated-admit-cards-report.xlsx"');
+  res.send(buffer);
 });
 
 export const deleteAdmitCard = asyncHandler(async (req, res) => {
@@ -230,115 +454,189 @@ export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
 });
 
 const buildHs100AdmitCardPdf = async (student, card) => {
-  // Load and modify the exact supplied PDF template using pdf-lib only.
+  // Match the acknowledgement-slip PDF-lib workflow: load the original static
+  // PDF and draw only dynamic fields over it. Logos, watermark, instructions,
+  // border, signature and stamp remain untouched.
+  //
+  // The previous code used NotoSansDevanagari-Bold for English headings and
+  // labels. That font has no Latin glyphs, which caused the square characters
+  // visible in the generated PDF. Use the same Helvetica fonts as the
+  // acknowledgement-slip generator for English dynamic content.
   const templatePath = path.resolve(__dirname, "../../../public/template/hs100admitcardl1.pdf");
   const templateBytes = await fs.readFile(templatePath);
   const pdf = await PDFDocument.load(templateBytes);
   pdf.registerFontkit(fontkit);
 
-  const regularBytes = await fs.readFile(path.resolve(__dirname, "../../../public/fonts/NotoSans-Regular.ttf"));
-  const boldBytes = await fs.readFile(path.resolve(__dirname, "../../../public/fonts/NotoSansDevanagari-Bold.ttf"));
-  const hindiBytes = await fs.readFile(path.resolve(__dirname, "../../../public/fonts/NotoSansDevanagari-Regular.ttf"));
-  const regular = await pdf.embedFont(regularBytes);
-  const hindi = await pdf.embedFont(hindiBytes);
-  const bold = await pdf.embedFont(boldBytes);
-
+  const regular = await pdf.embedFont(StandardFonts.Helvetica);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
   const page = pdf.getPages()[0];
+  if (!page) throw new Error("HS100 L1 admit-card template has no pages");
+
   const { width: pageWidth, height: pageHeight } = page.getSize();
   const black = rgb(0.08, 0.08, 0.08);
   const green = rgb(48 / 255, 105 / 255, 57 / 255);
   const border = rgb(65 / 255, 65 / 255, 65 / 255);
 
-  // The reference layout coordinates are measured from the top-left,
-  // so convert them to pdf-lib's bottom-left coordinate system.
   const drawTopText = (text, x, top, size, font = regular, color = black, align = "left") => {
-    const value = String(text ?? "");
-    const chunks = font === regular
-      ? (value.match(/[\u0900-\u097F]+|[^\u0900-\u097F]+/g) || []).map(part => ({
-          text: part,
-          font: /[\u0900-\u097F]/.test(part) ? hindi : regular,
-        }))
-      : [{ text: value, font }];
-    const textWidth = chunks.reduce((sum, chunk) => sum + chunk.font.widthOfTextAtSize(chunk.text, size), 0);
-    let cursorX = align === "center" ? x - textWidth / 2 : align === "right" ? x - textWidth : x;
-    for (const chunk of chunks) {
-      page.drawText(chunk.text, {
-        x: cursorX,
-        y: pageHeight - top - size,
-        size,
-        font: chunk.font,
-        color,
-      });
-      cursorX += chunk.font.widthOfTextAtSize(chunk.text, size);
-    }
+    const value = String(text ?? "").trim();
+    if (!value) return;
+    const textWidth = font.widthOfTextAtSize(value, size);
+    const drawX = align === "center" ? x - textWidth / 2 : align === "right" ? x - textWidth : x;
+    page.drawText(value, {
+      x: drawX,
+      y: pageHeight - top - size,
+      size,
+      font,
+      color,
+      maxWidth: Math.max(1, pageWidth - drawX - 12),
+    });
   };
 
   const centerTopText = (text, top, size, font = bold, color = green) =>
     drawTopText(text, pageWidth / 2, top, size, font, color, "center");
 
-  const dateText = new Date(card.L1ExaminationDate).toLocaleDateString("en-IN", {
-    day: "2-digit", month: "long", year: "numeric", timeZone: "Asia/Kolkata",
-  });
+  const formatOrdinalDate = (value) => {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    const parts = new Intl.DateTimeFormat("en-IN", {
+      day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Kolkata",
+    }).formatToParts(date);
+    const day = Number(parts.find((part) => part.type === "day")?.value || 0);
+    const suffix = day % 100 >= 11 && day % 100 <= 13
+      ? "th" : ({ 1: "st", 2: "nd", 3: "rd" }[day % 10] || "th");
+    return `${day}${suffix} ${parts.find((part) => part.type === "month")?.value || ""}, ${parts.find((part) => part.type === "year")?.value || ""}`;
+  };
 
-  // Green headings retain the requested larger font and raised placement.
-  centerTopText("Directorate of School Education (DSE) Shiksha Sadan, Haryana", 91, 14);
-  centerTopText("Haryana Super 100 Level 1 Examination (2027-29)", 116, 15);
-  centerTopText("E – Admit Card", 145, 12, bold, black);
-  centerTopText(`Examination Date: ${dateText}`, 162, 9, regular, black);
-  centerTopText("Reporting Time: 10:30 AM, Exam Time: 11:30 AM", 176, 8.5, regular, black);
+  const formatDob = (value) => {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" });
+  };
+
+  // Header typography and student table are positioned to match the supplied
+  // acknowledgement-slip reference. Keep the original admit-card template as
+  // the background so its logos, watermark, instructions, border and stamps
+  // are not redrawn or disturbed.
+  centerTopText("Directorate of School Education (DSE) Shiksha Sadan, Haryana", 52, 13, bold, green);
+  centerTopText("Haryana Super 100 Level 1 Exam (2027-29)", 78, 14, bold, green);
+  centerTopText("E – Admit Card", 105, 12.5, bold, black);
+  centerTopText(`Examination Date: ${formatOrdinalDate(card.L1ExaminationDate)}`, 124, 10.8, bold, black);
+  centerTopText("Reporting Time: 11:00 AM, Exam Time: 12:00 PM to 02:00 PM (2 Hours)", 139, 9.8, bold, black);
 
   const rows = [
     ["Student Name", student.name],
     ["Father's Name", student.fatherName],
-    ["Date of Birth", student.dob ? new Date(student.dob).toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" }) : ""],
+    ["Date of Birth", formatDob(student.dob)],
     ["Category", student.category],
     ["SRN Number", student.studentSrn],
     ["Exam Roll Number", card.l1RollNumber],
-    ["Aadhar Number", student.aadhar || ""],
-    ["Mobile Number", student.mobile || ""],
+    ["Aadhar Number", student.aadhar || student.aadhaar || student.aadhaarNumber || ""],
+    ["Mobile Number", student.mobile || student.personalContact || student.parentContact || ""],
     ["District", student.districtId?.districtName || ""],
     ["Block", student.blockDistrictId?.blockName || ""],
     ["Examination Centre", card.L1ExaminationCenter?.examinationCenter || ""],
   ];
 
-  const tableX = 32;
-  const tableTop = 210;
-  const tableW = 385;
-  const labelW = 145;
-  const rowH = 17;
-  const photoX = 440;
-  const photoW = 105;
-  const photoH = rows.length * rowH;
+  // A4 layout: the table grows horizontally for longer examination-centre
+  // names, while the photograph placeholder remains passport size (35 x 45 mm).
+  const tableX = 48;
+  const tableTop = 180;
+  const labelW = 130;
+  const minTableW = 320;
+  const maxTableW = Math.max(minTableW, pageWidth - tableX - 14 - (35 * 72 / 25.4) - 42);
+  const photoW = 35 * 72 / 25.4;
+  const photoH = 45 * 72 / 25.4;
+  const rowFontSize = 9.2;
+  const labelFontSize = 9.2;
+  const cellPadX = 5;
+  const cellPadY = 4.5;
+  const rowMinH = 20;
+  const valueFont = regular;
+  const labelFont = bold;
+  const centreValue = String(rows[rows.length - 1][1] ?? "").trim();
+  const centreTextWidth = valueFont.widthOfTextAtSize(centreValue, rowFontSize);
+  const desiredTableW = Math.max(minTableW, labelW + cellPadX * 2 + centreTextWidth + 12);
+  const tableW = Math.min(maxTableW, desiredTableW);
+  const valueW = tableW - labelW;
+  const photoX = tableX + tableW + 14;
 
-  rows.forEach(([label, value], index) => {
-    const top = tableTop + index * rowH;
-    const bottom = pageHeight - top - rowH;
+  const wrapCellText = (text, font, size, maxWidth) => {
+    const value = String(text ?? "").trim() || "-";
+    const words = value.split(/\s+/);
+    const lines = [];
+    let line = "";
+    for (const word of words) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, size) <= maxWidth || !line) {
+        if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
+          line = candidate;
+        } else {
+          // Split a single unusually long token without clipping it.
+          let chunk = "";
+          for (const char of word) {
+            const next = chunk + char;
+            if (chunk && font.widthOfTextAtSize(next, size) > maxWidth) {
+              lines.push(chunk);
+              chunk = char;
+            } else chunk = next;
+          }
+          line = chunk;
+        }
+      } else {
+        lines.push(line);
+        line = word;
+      }
+    }
+    if (line) lines.push(line);
+    return lines.length ? lines : [""];
+  };
+
+  const preparedRows = rows.map(([label, value]) => {
+    const labelLines = wrapCellText(label, labelFont, labelFontSize, labelW - cellPadX * 2);
+    const valueLines = wrapCellText(value, valueFont, rowFontSize, valueW - cellPadX * 2);
+    const lineCount = Math.max(labelLines.length, valueLines.length);
+    return { labelLines, valueLines, height: Math.max(rowMinH, lineCount * 9 + cellPadY * 2) };
+  });
+  const tableH = preparedRows.reduce((sum, row) => sum + row.height, 0);
+
+  const drawCellLines = (lines, x, rowTop, rowHeight, width, size, font) => {
+    const lineHeight = size + 1.8;
+    const blockHeight = lines.length * lineHeight;
+    let baselineTop = rowTop + Math.max(cellPadY, (rowHeight - blockHeight) / 2);
+    for (const line of lines) {
+      drawTopText(line, x + cellPadX, baselineTop, size, font, black);
+      baselineTop += lineHeight;
+    }
+  };
+
+  let currentTop = tableTop;
+  preparedRows.forEach((row) => {
+    const bottom = pageHeight - currentTop - row.height;
     page.drawRectangle({
-      x: tableX, y: bottom, width: tableW, height: rowH,
-      borderColor: border, borderWidth: 0.55,
+      x: tableX, y: bottom, width: tableW, height: row.height,
+      borderColor: border, borderWidth: 1.15,
     });
     page.drawLine({
       start: { x: tableX + labelW, y: bottom },
-      end: { x: tableX + labelW, y: bottom + rowH },
-      thickness: 0.55, color: border,
+      end: { x: tableX + labelW, y: bottom + row.height },
+      thickness: 1.15, color: border,
     });
-    drawTopText(label, tableX + 5, top + 4, 7.2, bold, black);
-
-    const displayValue = String(value || "-").slice(0, 52);
-    drawTopText(displayValue, tableX + labelW + 5, top + 4, 7.2, regular, black);
+    drawCellLines(row.labelLines, tableX, currentTop, row.height, labelW, labelFontSize, labelFont);
+    drawCellLines(row.valueLines, tableX + labelW, currentTop, row.height, valueW, rowFontSize, valueFont);
+    currentTop += row.height;
   });
 
-  // Photo placeholder is aligned with the top border of the details table.
+  // Passport photograph placeholder: 35 mm x 45 mm, vertically centred beside
+  // the student table, matching the acknowledgement-slip proportions.
+  const photoTop = tableTop;
   page.drawRectangle({
-    x: photoX,
-    y: pageHeight - tableTop - photoH,
-    width: photoW,
-    height: photoH,
-    borderColor: black,
-    borderWidth: 1,
+    x: photoX, y: pageHeight - photoTop - photoH,
+    width: photoW, height: photoH, borderColor: black, borderWidth: 1,
   });
-  drawTopText("Attest the passport-", photoX + photoW / 2, tableTop + photoH / 2 - 8, 8, regular, black, "center");
-  drawTopText("size photograph", photoX + photoW / 2, tableTop + photoH / 2 + 5, 8, regular, black, "center");
+  drawTopText("Attest the passport-", photoX + photoW / 2, photoTop + photoH / 2 - 5, 7.5, regular, black, "center");
+  drawTopText("size photograph", photoX + photoW / 2, photoTop + photoH / 2 + 7, 7.5, regular, black, "center");
 
   return Buffer.from(await pdf.save());
 };
@@ -508,6 +806,150 @@ export const getAllocationReport = asyncHandler(async (req, res) => {
     .sort((a, b) => a.district.localeCompare(b.district) || a.block.localeCompare(b.block) ||
       a.school.localeCompare(b.school) || a.centers.localeCompare(b.centers));
 
+
+  // Separate Excel-only allocation plan. The on-screen preview above remains unchanged.
+  // Each center can receive its configured capacity plus 50 students before block-wide
+  // equal distribution is used as a final fallback.
+  const excelRowsByCenter = new Map();
+  const centersByBlock = new Map();
+  for (const center of centers) {
+    const centerId = String(center._id);
+    const blockId = String(center.blockId || "");
+    const row = {
+      district: center.districtName || "",
+      block: center.blockName || "",
+      examinationCenter: center.examinationCenter || "",
+      examType,
+      capacityWithExtraClearance: Number(center.examinationCenterCapacity || 0) + 50,
+      preferredAtPreferredCenter: 0,
+      preferredRedirected: 0,
+      nonPreferred: 0,
+      grandTotal: 0,
+      _id: centerId,
+      _blockId: blockId,
+    };
+    excelRowsByCenter.set(centerId, row);
+    if (!centersByBlock.has(blockId)) centersByBlock.set(blockId, []);
+    centersByBlock.get(blockId).push(center);
+  }
+
+  const preferredByBlock = new Map();
+  const nonPreferredByBlock = new Map();
+  for (const student of students) {
+    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
+    const blockId = String(student.blockDistrictId || "");
+    if (preferredId && centerById.has(preferredId)) {
+      if (!preferredByBlock.has(blockId)) preferredByBlock.set(blockId, []);
+      preferredByBlock.get(blockId).push({ student, preferredId, schoolKey });
+    } else {
+      if (!nonPreferredByBlock.has(blockId)) nonPreferredByBlock.set(blockId, []);
+      nonPreferredByBlock.get(blockId).push(student);
+    }
+  }
+
+  const chooseCenter = (blockCenters, { excludeId = "", respectClearance = true } = {}) => {
+    const candidates = blockCenters
+      .filter(center => !excludeId || String(center._id) !== excludeId)
+      .filter(center => !respectClearance ||
+        excelRowsByCenter.get(String(center._id)).grandTotal <
+          excelRowsByCenter.get(String(center._id)).capacityWithExtraClearance);
+    if (!candidates.length) return null;
+    return candidates.reduce((best, current) => {
+      const a = excelRowsByCenter.get(String(current._id));
+      const b = excelRowsByCenter.get(String(best._id));
+      return a.grandTotal < b.grandTotal ? current : best;
+    });
+  };
+
+  const addExcelAllocation = (center, category) => {
+    const row = excelRowsByCenter.get(String(center._id));
+    if (!row) return;
+    row[category] += 1;
+    row.grandTotal += 1;
+  };
+
+  const blockIdsForExcel = new Set([
+    ...preferredByBlock.keys(),
+    ...nonPreferredByBlock.keys(),
+  ]);
+
+  for (const blockId of blockIdsForExcel) {
+    const blockCenters = centersByBlock.get(blockId) || [];
+    if (!blockCenters.length) continue;
+
+    // Process preferred schools with the highest registration count first for each
+    // preferred center, so larger schools retain their requested center priority.
+    const preferredEntries = preferredByBlock.get(blockId) || [];
+    const preferredGroups = new Map();
+    for (const entry of preferredEntries) {
+      const key = `${entry.preferredId}|${entry.schoolKey}`;
+      if (!preferredGroups.has(key)) preferredGroups.set(key, {
+        preferredId: entry.preferredId, schoolKey: entry.schoolKey, students: [],
+      });
+      preferredGroups.get(key).students.push(entry.student);
+    }
+    const orderedPreferredGroups = [...preferredGroups.values()].sort((a, b) =>
+      b.students.length - a.students.length ||
+      a.schoolKey.localeCompare(b.schoolKey)
+    );
+
+    const overflowPreferred = [];
+    for (const group of orderedPreferredGroups) {
+      const preferredCenter = centerById.get(group.preferredId);
+      const preferredRow = excelRowsByCenter.get(group.preferredId);
+      // A preference is honored only up to that center's capacity + 50 clearance.
+      for (const student of group.students) {
+        if (preferredRow && preferredRow.grandTotal < preferredRow.capacityWithExtraClearance) {
+          addExcelAllocation(preferredCenter, "preferredAtPreferredCenter");
+        } else {
+          overflowPreferred.push({ preferredId: group.preferredId, student });
+        }
+      }
+    }
+
+    // Overflowing preferred students are redirected only to other centers in the
+    // same block, using remaining +50 clearance and balancing the receiving load.
+    const redirectedStillWaiting = [];
+    for (const entry of overflowPreferred) {
+      const target = chooseCenter(blockCenters, { excludeId: entry.preferredId, respectClearance: true });
+      if (target) addExcelAllocation(target, "preferredRedirected");
+      else redirectedStillWaiting.push(entry);
+    }
+
+    // If the block's combined center clearances are exhausted, distribute the
+    // remaining preferred students equally across all centers in that block.
+    for (const entry of redirectedStillWaiting) {
+      const target = chooseCenter(blockCenters, { respectClearance: false });
+      if (target) addExcelAllocation(target, "preferredRedirected");
+    }
+
+    // Non-preferred students are considered after all preferred students. Use
+    // available center clearance first, then balance any remaining students evenly.
+    const nonPreferredStudents = nonPreferredByBlock.get(blockId) || [];
+    for (const student of nonPreferredStudents) {
+      const target = chooseCenter(blockCenters, { respectClearance: true });
+      if (target) addExcelAllocation(target, "nonPreferred");
+      else {
+        const balancedTarget = chooseCenter(blockCenters, { respectClearance: false });
+        if (balancedTarget) addExcelAllocation(balancedTarget, "nonPreferred");
+      }
+    }
+  }
+
+  const excelAllocationRows = [...excelRowsByCenter.values()]
+    .map(({ _id, _blockId, ...row }) => ({
+      District: row.district,
+      Block: row.block,
+      "Examination Center": row.examinationCenter,
+      "Exam Type": row.examType,
+      "Capacity extra clearance (50)": row.capacityWithExtraClearance,
+      "Student allocation based on preference": row.preferredAtPreferredCenter,
+      "Preferred students not allocated at preferred center": row.preferredRedirected,
+      "Student allocation of non-preferred students": row.nonPreferred,
+      "Grand Total": row.grandTotal,
+    }));
+
   res.json(new ApiResponse(200, {
     examType,
     totalStudents: students.length,
@@ -516,5 +958,6 @@ export const getAllocationReport = asyncHandler(async (req, res) => {
     unassignedStudents: rows.filter(row => row.unassigned).reduce((sum, row) => sum + row.studentsAllocation, 0),
     rows,
     schoolRows,
+    excelAllocationRows,
   }, "Allocation report fetched"));
 });
