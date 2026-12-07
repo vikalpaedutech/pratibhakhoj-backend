@@ -16,6 +16,10 @@ const schema = new Schema({
   ] },
   examActive: { type: Boolean, default: true },
   landingMessage: { type: String, trim: true, default: "Registrations coming soon" },
+  admitCardControls: {
+    MB: { enabled: { type: Boolean, default: false } },
+    HS100: { enabled: { type: Boolean, default: false } },
+  },
   registrationControls: {
     MB: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
     HS100: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },

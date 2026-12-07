@@ -203,8 +203,8 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
   if (districtId !== "ALL") studentQuery.districtId = districtId;
   if (blockId !== "ALL") studentQuery.blockDistrictId = blockId;
   const students = await Student.find(studentQuery)
-    .select("_id districtId blockDistrictId schoolDistrictId examType")
-    .sort({ districtId: 1, blockDistrictId: 1, _id: 1 }).lean();
+    .select("_id name studentSrn districtId blockDistrictId schoolDistrictId examType")
+    .sort({ districtId: 1, blockDistrictId: 1, name: 1, studentSrn: 1 }).collation({ locale: "en", strength: 2 }).lean();
 
   if (!students.length) {
     return res.json(new ApiResponse(200, {
@@ -212,8 +212,6 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     }, "No verified students found for the selected scope"));
   }
 
-  // Load the same active centers and preference sources used by the Revised
-  // Allocation worksheet. Calculate across the selected scope before writing cards.
   const schoolIds = [...new Set(students.map(student => student.schoolDistrictId).filter(Boolean).map(String))];
   const [centers, schoolPrefs, blockPrefs] = await Promise.all([
     ExaminationCenter.find({ isActive: true, examType })
@@ -225,8 +223,49 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
       ? BlockSchoolCenterPreference.find({ schoolId: { $in: schoolIds }, program: examType }).lean()
       : [],
   ]);
+
   const assignedCenterByStudent = buildRevisedAllocationPlan(students, centers, schoolPrefs, blockPrefs);
   const centerById = new Map(centers.map(center => [String(center._id), center]));
+  const blockIds = [...new Set(students.map(student => String(student.blockDistrictId)).filter(Boolean))];
+  const blocks = await Block.find({ _id: { $in: blockIds } }).select("_id blockId blockName").lean();
+  const blockById = new Map(blocks.map(block => [String(block._id), block]));
+
+  // Roll number format requested: 27 + 3-digit block ID + 1-digit center-in-block + 3-digit student sequence.
+  // Student sequence restarts at 001 for each center and students are sorted by name.
+  const studentsByCenter = new Map();
+  for (const student of students) {
+    const assignedCenterId = assignedCenterByStudent.get(String(student._id));
+    // Only students with an active schedule participate in the generated roll sequence.
+    if (!assignedCenterId || !scheduleByDistrict.has(String(student.districtId))) continue;
+    if (!studentsByCenter.has(assignedCenterId)) studentsByCenter.set(assignedCenterId, []);
+    studentsByCenter.get(assignedCenterId).push(student);
+  }
+
+  const rollNumberByStudent = new Map();
+  for (const [centerId, centerStudents] of studentsByCenter) {
+    const center = centerById.get(centerId);
+    if (!center || center.centerNumberInBlock === null || center.centerNumberInBlock === undefined) {
+      throw new ApiError(400, `Center sequence is not initialized for ${center?.examinationCenter || centerId}. Go to Examination Centers and click "Initiate sequence" for ${examType}.`);
+    }
+    const centerNumber = Number(center.centerNumberInBlock);
+    if (!Number.isInteger(centerNumber) || centerNumber < 0 || centerNumber > 9) {
+      throw new ApiError(400, `Invalid centerNumberInBlock for ${center.examinationCenter}. Re-initiate center sequence.`);
+    }
+
+    centerStudents.sort((a, b) =>
+      String(a.name || "").localeCompare(String(b.name || ""), "en", { sensitivity: "base" }) ||
+      String(a.studentSrn || "").localeCompare(String(b.studentSrn || ""))
+    );
+    for (let index = 0; index < centerStudents.length; index++) {
+      const student = centerStudents[index];
+      const block = blockById.get(String(student.blockDistrictId));
+      if (!block) continue;
+      const code = blockCode(block);
+      const sequence = index + 1;
+      if (sequence > 999) throw new ApiError(400, `More than 999 students are assigned to ${center.examinationCenter}. The requested roll-number format supports 001-999.`);
+      rollNumberByStudent.set(String(student._id), `27${code}${centerNumber}${String(sequence).padStart(3, "0")}`);
+    }
+  }
 
   const studentIds = students.map(student => student._id);
   const existingCards = await AdmitCard.find({
@@ -234,56 +273,52 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
   }).lean();
   const existingByStudent = new Map(existingCards.map(card => [String(card.studentId), card]));
 
-  let created = 0, updated = 0, skipped = 0;
-  const counters = new Map();
+  const targets = [];
+  let skipped = 0;
   for (const student of students) {
     const schedule = scheduleByDistrict.get(String(student.districtId));
     const assignedCenterId = assignedCenterByStudent.get(String(student._id));
     const center = assignedCenterId ? centerById.get(assignedCenterId) : null;
-    if (!schedule || !center || !student.districtId || !student.blockDistrictId) {
+    const l1RollNumber = rollNumberByStudent.get(String(student._id));
+    if (!schedule || !center || !l1RollNumber || !student.districtId || !student.blockDistrictId) {
       skipped++;
       continue;
     }
+    targets.push({ student, schedule, center, l1RollNumber, existing: existingByStudent.get(String(student._id)) });
+  }
 
-    const existing = existingByStudent.get(String(student._id));
+  // Temporarily move existing roll numbers out of the unique index so that
+  // name-order changes can safely swap/resequence numbers without duplicate-key conflicts.
+  const existingTargets = targets.filter(item => item.existing);
+  if (existingTargets.length) {
+    await AdmitCard.bulkWrite(existingTargets.map(item => ({
+      updateOne: {
+        filter: { _id: item.existing._id },
+        update: { $set: { l1RollNumber: `TMP-${String(item.existing._id)}` } },
+      },
+    })), { ordered: true });
+  }
+
+  let created = 0, updated = 0;
+  for (const item of targets) {
+    const { student, schedule, center, l1RollNumber, existing } = item;
     if (existing) {
       const centerChanged = String(existing.L1ExaminationCenter) !== String(center._id);
       const dateChanged = new Date(existing.L1ExaminationDate).getTime() !== new Date(schedule.examDate).getTime();
-      if (centerChanged || dateChanged) {
-        await AdmitCard.updateOne({ _id: existing._id }, { $set: {
-          L1ExaminationDistrict: student.districtId,
-          L1ExaminationBlock: student.blockDistrictId,
-          L1ExaminationCenter: center._id,
-          L1ExaminationDate: schedule.examDate,
-          // A previously downloaded card must be downloaded again if its venue/date changes.
-          ...(centerChanged || dateChanged ? { L1AdmitCardDownloaded: false } : {}),
-        } });
-        updated++;
-      } else {
-        skipped++;
-      }
+      const rollChanged = String(existing.l1RollNumber || "") !== l1RollNumber;
+      await AdmitCard.updateOne({ _id: existing._id }, { $set: {
+        l1RollNumber,
+        L1ExaminationDistrict: student.districtId,
+        L1ExaminationBlock: student.blockDistrictId,
+        L1ExaminationCenter: center._id,
+        L1ExaminationDate: schedule.examDate,
+        ...(centerChanged || dateChanged || rollChanged ? { L1AdmitCardDownloaded: false } : {}),
+      } });
+      if (centerChanged || dateChanged || rollChanged) updated++;
+      else skipped++;
       continue;
     }
 
-    const [district, block] = await Promise.all([
-      District.findById(student.districtId).lean(),
-      Block.findById(student.blockDistrictId).lean(),
-    ]);
-    if (!district || !block) { skipped++; continue; }
-
-    const code = blockCode(block);
-    const session = String(new Date(schedule.examDate).getFullYear()).slice(-2);
-    const counterKey = `${session}-${code}`;
-    if (!counters.has(counterKey)) {
-      const prefix = `${session}${code}`;
-      const last = await AdmitCard.findOne({ l1RollNumber: new RegExp(`^${prefix}\\d{4}$`) })
-        .sort({ l1RollNumber: -1 }).select("l1RollNumber").lean();
-      counters.set(counterKey, last ? Number(last.l1RollNumber.slice(-4)) : 0);
-    }
-    const next = counters.get(counterKey) + 1;
-    if (next > 9999) throw new ApiError(400, `Roll number sequence exhausted for block ${block.blockName}`);
-    counters.set(counterKey, next);
-    const l1RollNumber = `${session}${code}${String(next).padStart(4, "0")}`;
     await AdmitCard.create({
       studentId: student._id, l1RollNumber,
       L1ExaminationDistrict: student.districtId,
@@ -297,7 +332,7 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
 
   res.json(new ApiResponse(200, {
     totalVerifiedStudents: students.length, created, updated, skipped,
-  }, "Admit card generation completed using revised allocation"));
+  }, "Admit card generation completed using block-center sequence and name-wise roll numbering"));
 });
 
 export const listAdmitCards = asyncHandler(async (req, res) => {

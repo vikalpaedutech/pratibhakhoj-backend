@@ -36,6 +36,10 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
   res.json(new ApiResponse(200, {
     examActive: settings.examActive !== false,
     landingMessage: settings.landingMessage || "Registrations coming soon",
+    admitCardControls: {
+      MB: { enabled: settings.admitCardControls?.MB?.enabled === true },
+      HS100: { enabled: settings.admitCardControls?.HS100?.enabled === true },
+    },
     registrationControls: {
       MB: { enabled: settings.registrationControls?.MB?.enabled !== false, message: settings.registrationControls?.MB?.message || "" },
       HS100: { enabled: settings.registrationControls?.HS100?.enabled !== false, message: settings.registrationControls?.HS100?.message || "" },
@@ -53,6 +57,15 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
   await readExamSettings();
   const updates = {};
   if (typeof req.body.examActive === "boolean") updates.examActive = req.body.examActive;
+  if (req.body.admitCardControls !== undefined) {
+    if (!req.body.admitCardControls || typeof req.body.admitCardControls !== "object" || Array.isArray(req.body.admitCardControls)) throw new ApiError(400, "Admit-card controls must be an object");
+    for (const code of ["MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.admitCardControls, code)) continue;
+      const enabled = req.body.admitCardControls[code]?.enabled;
+      if (typeof enabled !== "boolean") throw new ApiError(400, `${code} admit-card status must be true or false`);
+      updates[`admitCardControls.${code}.enabled`] = enabled;
+    }
+  }
   if (req.body.registrationControls !== undefined) {
     if (!req.body.registrationControls || typeof req.body.registrationControls !== "object" || Array.isArray(req.body.registrationControls)) {
       throw new ApiError(400, "Registration controls must be an object");

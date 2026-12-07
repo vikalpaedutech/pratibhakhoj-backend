@@ -13,6 +13,8 @@ const schema = new Schema({
   examType: { type: String, trim: true, default: "" },
   examLevel: { type: String, trim: true, default: "" },
   paperCount: { type: Number, min: 0, default: 0 },
+  // Stable zero-based sequence of this center within its block for roll-number generation.
+  centerNumberInBlock: { type: Number, min: 0, max: 9, default: null },
   // User who originally created this examination center.
   // Optional to remain compatible with centers created before this field existed.
   createdBy: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },

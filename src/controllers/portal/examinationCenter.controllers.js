@@ -78,6 +78,60 @@ export const listExaminationCenters = asyncHandler(async (req, res) => {
   res.json(new ApiResponse(200, rows, "Examination centers fetched"));
 });
 
+export const initiateCenterSequence = asyncHandler(async (req, res) => {
+  const examType = String(req.body?.examType || "").trim().toUpperCase();
+  const offset = Math.max(0, Number.parseInt(req.body?.offset ?? 0, 10) || 0);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.body?.limit ?? 25, 10) || 25));
+  if (!["MB", "HS100"].includes(examType)) throw new ApiError(400, "Select a valid exam type (MB or HS100)");
+
+  const centers = await ExaminationCenter.find({ isActive: true, examType })
+    .select("_id blockId blockName examinationCenter")
+    .sort({ blockName: 1, examinationCenter: 1, _id: 1 })
+    .collation({ locale: "en", strength: 2 })
+    .lean();
+
+  const grouped = new Map();
+  for (const center of centers) {
+    const key = String(center.blockId);
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(center);
+  }
+  for (const [blockId, rows] of grouped) {
+    if (rows.length > 10) {
+      throw new ApiError(400, `Block ${rows[0]?.blockName || blockId} has ${rows.length} active ${examType} centers. The requested roll-number format supports a maximum of 10 centers per block (0-9).`);
+    }
+  }
+
+  const numbered = [];
+  for (const rows of grouped.values()) {
+    rows.forEach((center, index) => numbered.push({ _id: center._id, centerNumberInBlock: index }));
+  }
+  numbered.sort((a, b) => {
+    const ai = centers.findIndex(c => String(c._id) === String(a._id));
+    const bi = centers.findIndex(c => String(c._id) === String(b._id));
+    return ai - bi;
+  });
+
+  const batch = numbered.slice(offset, offset + limit);
+  if (batch.length) {
+    await ExaminationCenter.bulkWrite(batch.map(row => ({
+      updateOne: {
+        filter: { _id: row._id, examType, isActive: true },
+        update: { $set: { centerNumberInBlock: row.centerNumberInBlock } },
+      },
+    })), { ordered: true });
+  }
+
+  const processed = Math.min(offset + batch.length, numbered.length);
+  res.json(new ApiResponse(200, {
+    examType,
+    total: numbered.length,
+    processed,
+    nextOffset: processed,
+    done: processed >= numbered.length,
+  }, `Center sequence updated: ${processed} of ${numbered.length}`));
+});
+
 export const createExaminationCenter = asyncHandler(async (req, res) => {
   const row = await createOrReactivateExaminationCenter(await centerPayload(req.body), req.user?._id);
   res.status(201).json(new ApiResponse(201, row, "Examination center created"));

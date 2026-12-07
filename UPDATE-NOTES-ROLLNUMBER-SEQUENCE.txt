@@ -1,0 +1,27 @@
+ROLL NUMBER / EXAMINATION CENTER SEQUENCE UPDATE
+
+Implemented only the changes described in rollnumber logic.docx.
+
+1. Examination Centers page:
+   - Added an exam-type selector (HS100 / MB).
+   - Added "Initiate sequence to Examination centers".
+   - Sequence is assigned 0-9 independently within each block, for the selected exam type.
+   - Active centers are sorted alphabetically by examination center name within each block.
+   - Processing runs in batches of 25; the UI displays processed / total counts and a loading state.
+   - Values are stored in examinationcenters.centerNumberInBlock.
+   - Blocks with more than 10 active centers for the selected exam type are rejected because the requested roll number format reserves one digit for centerNumberInBlock.
+
+2. Admit card generation:
+   - Roll number format: 27 + 3-digit numeric blockId + 1-digit centerNumberInBlock + 3-digit student sequence.
+   - Example: block 026, center number 9, student sequence 001 => 270269001.
+   - Students assigned to each center are sorted by student name (case-insensitive), then SRN for ties.
+   - Student sequence starts at 001 separately for each center.
+   - Existing admit-card records are updated when their center, date, or roll number changes; downloaded status is reset when those details change.
+   - Generation stops with a clear message if the selected center's sequence has not been initiated.
+
+No existing project files were removed. Existing allocation, PDF generation, acknowledgement slip, reports, and other routes/features were not intentionally changed.
+
+Validation performed:
+- Node syntax checks passed for the modified backend controller and route files.
+- ZIP integrity check performed.
+- Live MongoDB/browser generation was not available in this environment.

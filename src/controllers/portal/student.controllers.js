@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import XLSX from "xlsx";
 
 import { Student } from "../../models/portal/student.models.js";
+import { AdmitCard } from "../../models/portal/admitCard.models.js";
 import { StudentLog } from "../../models/portal/studentLog.models.js";
 import { School } from "../../models/portal/school.models.js";
 import { District } from "../../models/portal/district.models.js";
@@ -31,6 +32,17 @@ const getExam = (examType) => {
   if (!config) throw new ApiError(400, "examType must be MB or HS100");
   return { code: String(examType).toUpperCase(), ...config };
 };
+// Bulk HS100 registration is closed for non-admin officials. Keep the check
+// server-side as well as in the UI so direct API calls cannot bypass it.
+const assertBulkExamAllowed = async (user, examType) => {
+  const code = String(examType || "").toUpperCase();
+  if (code !== "HS100") return;
+  const role = await Role.findById(user?.roleId).select("code").lean();
+  if (role?.code !== "ADMIN") {
+    throw new ApiError(403, "Registration Closed: Haryana Super 100 bulk registration is closed.");
+  }
+};
+
 
 const cleanString = (value) => {
   if (value === undefined || value === null) return null;
@@ -1592,19 +1604,18 @@ export const publicLevel1DistrictBlockDashboard = asyncHandler(async (req, res) 
     studentMatch.districtId = new mongoose.Types.ObjectId(districtId);
   }
 
-  const [districts, blocks, registrationCounts] = await Promise.all([
+  const [districts, blocks, registrationCounts, admitDownloads] = await Promise.all([
     District.find(districtFilter).select("districtName districtId").sort({ districtName: 1 }).lean(),
     Block.find(blockFilter).select("districtId blockName blockId").sort({ blockName: 1 }).lean(),
-    Student.aggregate([
-      { $match: studentMatch },
-      { $group: { _id: { districtId: "$districtId", blockId: "$blockDistrictId" }, count: { $sum: 1 } } },
-    ]),
+    Student.aggregate([{ $match: studentMatch }, { $group: { _id: { districtId: "$districtId", blockId: "$blockDistrictId" }, count: { $sum: 1 } } }]),
+    AdmitCard.aggregate([{ $match: { examType, examinationLevel: "L1", L1AdmitCardDownloaded: true } }, { $lookup: { from: "students", localField: "studentId", foreignField: "_id", as: "student" } }, { $unwind: "$student" }, { $match: { "student.isActive": true, "student.examinationLevel": 1, "student.examType": examType, ...(districtId ? { "student.districtId": new mongoose.Types.ObjectId(districtId) } : {}) } }, { $group: { _id: { districtId: "$student.districtId", blockId: "$student.blockDistrictId" }, count: { $sum: 1 } } }]),
   ]);
   const counts = new Map(registrationCounts.map(item => [`${String(item._id.districtId)}:${String(item._id.blockId)}`, item.count]));
+  const downloadCounts = new Map(admitDownloads.map(item => [`${String(item._id.districtId)}:${String(item._id.blockId)}`, item.count]));
   const blockRowsByDistrict = new Map();
   for (const block of blocks) {
     const key = String(block.districtId);
-    const row = { _id: block._id, blockName: block.blockName, count: counts.get(`${key}:${String(block._id)}`) || 0 };
+    const row = { _id: block._id, blockName: block.blockName, count: counts.get(`${key}:${String(block._id)}`) || 0, admitCardDownloads: downloadCounts.get(`${key}:${String(block._id)}`) || 0 };
     if (!blockRowsByDistrict.has(key)) blockRowsByDistrict.set(key, []);
     blockRowsByDistrict.get(key).push(row);
   }
@@ -1641,20 +1652,20 @@ export const publicLevel1BlockSchoolDashboard = asyncHandler(async (req, res) =>
   }
   if (schoolTypes.length) schoolFilter.schoolType = { $in: schoolTypes };
 
-  const [blocks, schools, schoolCounts] = await Promise.all([
+  const [blocks, schools, schoolCounts, downloadedCounts] = await Promise.all([
     Block.find(blockFilter).select("districtId blockName blockId").sort({ blockName: 1 }).lean(),
     School.find(schoolFilter).select("schoolName blockId districtId schoolType").lean(),
-    Student.aggregate([
-      { $match: studentMatch },
-      { $group: { _id: { blockId: "$blockDistrictId", schoolId: "$schoolDistrictId" }, count: { $sum: 1 } } },
-    ]),
+    Student.aggregate([{ $match: studentMatch }, { $group: { _id: { blockId: "$blockDistrictId", schoolId: "$schoolDistrictId" }, count: { $sum: 1 } } }]),
+    AdmitCard.aggregate([{ $match: { examType, examinationLevel: "L1", L1AdmitCardDownloaded: true } }, { $lookup: { from: "students", localField: "studentId", foreignField: "_id", as: "student" } }, { $unwind: "$student" }, { $match: { "student.isActive": true, "student.examinationLevel": 1, "student.examType": examType, ...(districtId ? { "student.districtId": new mongoose.Types.ObjectId(districtId) } : {}), ...(blockId ? { "student.blockDistrictId": new mongoose.Types.ObjectId(blockId) } : {}) } }, { $group: { _id: { blockId: "$student.blockDistrictId", schoolId: "$student.schoolDistrictId" }, count: { $sum: 1 } } }]),
   ]);
   const counts = new Map(schoolCounts.map(item => [`${String(item._id.blockId)}:${String(item._id.schoolId)}`, item.count]));
+  const downloaded = new Map(downloadedCounts.map(item => [`${String(item._id.blockId)}:${String(item._id.schoolId)}`, item.count]));
   const rows = blocks.map(block => {
     const blockSchools = schools.filter(school => String(school.blockId) === String(block._id))
       .map(school => ({
         _id: school._id, schoolName: school.schoolName, schoolType: school.schoolType || "",
         count: counts.get(`${String(block._id)}:${String(school._id)}`) || 0,
+        admitCardDownloads: downloaded.get(`${String(block._id)}:${String(school._id)}`) || 0,
       }))
       .filter(school => countThreshold === null || school.count <= countThreshold)
       .sort((a,b)=>b.count-a.count || a.schoolName.localeCompare(b.schoolName));
@@ -1757,6 +1768,37 @@ export const exportPublicLevel1Dashboard = asyncHandler(async (req, res) => {
       .map((row,index)=>({"#":index+1,...row}));
     filename=`${examType}_block_school_report.xlsx`;
   }
+  // Add L1 admit-card download counts to the existing dashboard exports.
+  const downloadedRows = await AdmitCard.aggregate([
+    { $match: { examType, examinationLevel: "L1", L1AdmitCardDownloaded: true } },
+    { $lookup: { from: "students", localField: "studentId", foreignField: "_id", as: "student" } },
+    { $unwind: "$student" },
+    { $match: { "student.isActive": true, "student.examinationLevel": 1, "student.examType": examType,
+      ...(districtId ? { "student.districtId": new mongoose.Types.ObjectId(districtId) } : {}),
+      ...(blockId ? { "student.blockDistrictId": new mongoose.Types.ObjectId(blockId) } : {}) } },
+    { $group: { _id: { districtId: "$student.districtId", blockId: "$student.blockDistrictId", schoolId: "$student.schoolDistrictId" }, count: { $sum: 1 } } },
+  ]);
+  const downloadedBySchool = new Map(downloadedRows.map(item => [`${String(item._id.blockId)}:${String(item._id.schoolId)}`, item.count]));
+  const downloadedByBlock = new Map();
+  for (const item of downloadedRows) {
+    const key = String(item._id.blockId);
+    downloadedByBlock.set(key, (downloadedByBlock.get(key) || 0) + item.count);
+  }
+  if (view === "block-school") {
+    const schoolsForExport = await School.find({ isActive: true, ...(districtId ? { districtId } : {}), ...(blockId ? { blockId } : {}), ...(schoolTypes.length ? { schoolType: { $in: schoolTypes } } : {}) }).select("_id blockId schoolName").lean();
+    const blockLookup = await Block.find({ _id: { $in: schoolsForExport.map(school => school.blockId) } }).select("_id blockName districtId").lean();
+    const blockById = new Map(blockLookup.map(block => [String(block._id), block]));
+    const districtLookup = await District.find({ _id: { $in: blockLookup.map(block => block.districtId) } }).select("_id districtName").lean();
+    const districtById = new Map(districtLookup.map(district => [String(district._id), district.districtName]));
+    const byName = new Map(schoolsForExport.map(school => { const block = blockById.get(String(school.blockId)); return [`${districtById.get(String(block?.districtId)) || "-"}:${block?.blockName || "-"}:${school.schoolName}`, downloadedBySchool.get(`${String(school.blockId)}:${String(school._id)}`) || 0]; }));
+    rows = rows.map(row => ({ ...row, "Admit Card Downloads": byName.get(`${row.District}:${row.Block}:${row.School}`) || 0 }));
+  } else {
+    const blocksForExport = await Block.find({ isActive: true, ...(districtId ? { districtId } : {}) }).select("_id blockName").lean();
+    const districtRows = await District.find({ _id: { $in: blocksForExport.map(block => block.districtId) } }).select("_id districtName").lean();
+    const districtNames = new Map(districtRows.map(district => [String(district._id), district.districtName]));
+    const byName = new Map(blocksForExport.map(block => [`${districtNames.get(String(block.districtId)) || "-"}:${block.blockName}`, downloadedByBlock.get(String(block._id)) || 0]));
+    rows = rows.map(row => ({ ...row, "Admit Card Downloads": byName.get(`${row.District}:${row.Block}`) || 0 }));
+  }
   const worksheet=XLSX.utils.json_to_sheet(rows);
   const workbook=XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook,worksheet,"Report");
@@ -1810,6 +1852,7 @@ export const publicLevel1SchoolDashboard = asyncHandler(async (req, res) => {
       .lean(),
   ]);
 
+  const downloadedStudentIds = new Set((await AdmitCard.find({ studentId: { $in: students.map(student => student._id) }, examType, examinationLevel: "L1", L1AdmitCardDownloaded: true }).select("studentId").lean()).map(row => String(row.studentId)));
   const output = [];
   for (const student of students) {
     const key = getStoredFileKey(student.studentImage);
@@ -1831,6 +1874,7 @@ export const publicLevel1SchoolDashboard = asyncHandler(async (req, res) => {
       blockName: block?.blockName || "-",
       schoolName: school.schoolName,
       studentImage: previewUrl,
+      admitCardDownloaded: downloadedStudentIds.has(String(student._id)),
     });
   }
 
@@ -1948,6 +1992,7 @@ export const bulkDownloadAcknowledgements = asyncHandler(async (req, res) => {
 });
 
 export const generateBulkTemplate = asyncHandler(async (req, res) => {
+  await assertBulkExamAllowed(req.user, req.body.examType);
   req.setTimeout(0); res.setTimeout(0);
   const {
     districtId,
@@ -2037,6 +2082,7 @@ export const generateBulkTemplate = asyncHandler(async (req, res) => {
 });
 
 export const bulkRegisterStudents = asyncHandler(async (req, res) => {
+  await assertBulkExamAllowed(req.user, req.body.examType);
   await assertRegistrationOpen(req.body.examType);
   if (!req.file) throw new ApiError(400, "Excel file is required");
 
