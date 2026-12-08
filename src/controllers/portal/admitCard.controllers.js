@@ -64,7 +64,7 @@ const blockCode = (block) => {
 // Build the same capacity-aware allocation plan used by the "Revised Allocation"
 // worksheet. The plan is calculated over the complete eligible student set for the
 // selected generation scope before any admit-card records are created or updated.
-const buildRevisedAllocationPlan = (students, centers, schoolPrefs, blockPrefs) => {
+const buildRevisedAllocationPlan = (students, centers, schoolPrefs, blockPrefs, schoolById = new Map()) => {
   const centerById = new Map(centers.map(center => [String(center._id), center]));
   const schoolCenter = new Map();
   for (const pref of schoolPrefs) {
@@ -80,106 +80,69 @@ const buildRevisedAllocationPlan = (students, centers, schoolPrefs, blockPrefs) 
     if (id) blockCenter.set(key, String(id));
   }
 
-  const allocationRows = new Map();
+  const allocationCounts = new Map(centers.map(center => [String(center._id), 0]));
+  const studentCenter = new Map();
+  const pendingByBlock = new Map();
+
+  const getSchoolIdentity = (student) => {
+    const schoolId = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const school = schoolId ? schoolById.get(schoolId) : null;
+    const schoolName = school?.schoolName || student.schoolNameManual || "School not recorded";
+    const key = schoolId
+      ? `school:${schoolId}`
+      : `manual:${String(student.districtId || "")}:${String(student.blockDistrictId || "")}:${schoolName.trim().toLowerCase()}`;
+    return { key, schoolName };
+  };
+
+  // First preserve every valid preference, establishing the initial center loads.
+  for (const student of students) {
+    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
+    if (preferredId && centerById.has(preferredId)) {
+      allocationCounts.set(preferredId, (allocationCounts.get(preferredId) || 0) + 1);
+      studentCenter.set(String(student._id), preferredId);
+      continue;
+    }
+
+    const blockId = String(student.blockDistrictId || "");
+    if (!pendingByBlock.has(blockId)) pendingByBlock.set(blockId, new Map());
+    const schoolGroups = pendingByBlock.get(blockId);
+    const identity = getSchoolIdentity(student);
+    if (!schoolGroups.has(identity.key)) {
+      schoolGroups.set(identity.key, { schoolName: identity.schoolName, students: [] });
+    }
+    schoolGroups.get(identity.key).students.push(student);
+  }
+
+  // Match the "Allocation Report Revised" worksheet: allocate each non-preferred
+  // school as one indivisible group, largest schools first, to the currently
+  // least-loaded active center in that school's own block.
   const centersByBlock = new Map();
   for (const center of centers) {
-    const centerId = String(center._id);
-    const blockId = String(center.blockId || '');
-    allocationRows.set(centerId, {
-      grandTotal: 0,
-      capacityWithExtraClearance: Number(center.examinationCenterCapacity || 0) + 50,
-    });
+    const blockId = String(center.blockId || "");
     if (!centersByBlock.has(blockId)) centersByBlock.set(blockId, []);
     centersByBlock.get(blockId).push(center);
   }
 
-  const preferredByBlock = new Map();
-  const nonPreferredByBlock = new Map();
-  for (const student of students) {
-    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : '';
-    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
-    const blockId = String(student.blockDistrictId || '');
-    if (preferredId && centerById.has(preferredId)) {
-      if (!preferredByBlock.has(blockId)) preferredByBlock.set(blockId, []);
-      preferredByBlock.get(blockId).push({ student, preferredId, schoolKey });
-    } else {
-      if (!nonPreferredByBlock.has(blockId)) nonPreferredByBlock.set(blockId, []);
-      nonPreferredByBlock.get(blockId).push(student);
-    }
-  }
-
-  const studentCenter = new Map();
-  const chooseCenter = (blockCenters, { excludeId = '', respectClearance = true } = {}) => {
-    const candidates = blockCenters
-      .filter(center => !excludeId || String(center._id) !== excludeId)
-      .filter(center => !respectClearance ||
-        allocationRows.get(String(center._id)).grandTotal <
-          allocationRows.get(String(center._id)).capacityWithExtraClearance);
-    if (!candidates.length) return null;
-    return candidates.reduce((best, current) =>
-      allocationRows.get(String(current._id)).grandTotal <
-        allocationRows.get(String(best._id)).grandTotal ? current : best
-    );
-  };
-  const assign = (student, center) => {
-    if (!center) return;
-    const centerId = String(center._id);
-    allocationRows.get(centerId).grandTotal += 1;
-    studentCenter.set(String(student._id), centerId);
-  };
-
-  const blockIds = new Set([...preferredByBlock.keys(), ...nonPreferredByBlock.keys()]);
-  for (const blockId of blockIds) {
+  for (const [blockId, schoolGroups] of pendingByBlock) {
     const blockCenters = centersByBlock.get(blockId) || [];
     if (!blockCenters.length) continue;
 
-    // Larger preferred schools get priority at their requested center.
-    const preferredGroups = new Map();
-    for (const entry of preferredByBlock.get(blockId) || []) {
-      const key = `${entry.preferredId}|${entry.schoolKey}`;
-      if (!preferredGroups.has(key)) preferredGroups.set(key, {
-        preferredId: entry.preferredId, schoolKey: entry.schoolKey, students: [],
-      });
-      preferredGroups.get(key).students.push(entry.student);
-    }
-    const orderedGroups = [...preferredGroups.values()].sort((a, b) =>
-      b.students.length - a.students.length || a.schoolKey.localeCompare(b.schoolKey)
+    const orderedGroups = [...schoolGroups.values()].sort((a, b) =>
+      b.students.length - a.students.length ||
+      a.schoolName.localeCompare(b.schoolName)
     );
 
-    const overflowPreferred = [];
     for (const group of orderedGroups) {
-      const preferredCenter = centerById.get(group.preferredId);
-      const preferredRow = allocationRows.get(group.preferredId);
+      const target = blockCenters.reduce((best, current) =>
+        (allocationCounts.get(String(current._id)) || 0) <
+          (allocationCounts.get(String(best._id)) || 0) ? current : best
+      );
+      const targetId = String(target._id);
+      allocationCounts.set(targetId, (allocationCounts.get(targetId) || 0) + group.students.length);
       for (const student of group.students) {
-        if (preferredRow && preferredRow.grandTotal < preferredRow.capacityWithExtraClearance) {
-          assign(student, preferredCenter);
-        } else {
-          overflowPreferred.push({ preferredId: group.preferredId, student });
-        }
+        studentCenter.set(String(student._id), targetId);
       }
-    }
-
-    // Overflow from a preferred center can move only to another center in the
-    // student's own block, first using that center's additional 50-seat clearance.
-    const stillWaiting = [];
-    for (const entry of overflowPreferred) {
-      const target = chooseCenter(blockCenters, { excludeId: entry.preferredId, respectClearance: true });
-      if (target) assign(entry.student, target);
-      else stillWaiting.push(entry);
-    }
-
-    // If all block clearances are exhausted, balance remaining preferred students
-    // across every center in that same block.
-    for (const entry of stillWaiting) {
-      const target = chooseCenter(blockCenters, { respectClearance: false });
-      if (target) assign(entry.student, target);
-    }
-
-    // Non-preferred students are allocated only after preferred students.
-    for (const student of nonPreferredByBlock.get(blockId) || []) {
-      const target = chooseCenter(blockCenters, { respectClearance: true }) ||
-        chooseCenter(blockCenters, { respectClearance: false });
-      if (target) assign(student, target);
     }
   }
 
@@ -199,11 +162,11 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
   if (!schedules.length) throw new ApiError(400, "No active examination schedule found for the selected scope");
   const scheduleByDistrict = new Map(schedules.map(schedule => [String(schedule.districtId), schedule]));
 
-  const studentQuery = { examType, isVerified: true, verificationStatus: "Verified", isActive: true };
+  const studentQuery = { examType, isActive: true };
   if (districtId !== "ALL") studentQuery.districtId = districtId;
   if (blockId !== "ALL") studentQuery.blockDistrictId = blockId;
   const students = await Student.find(studentQuery)
-    .select("_id name studentSrn districtId blockDistrictId schoolDistrictId examType")
+    .select("_id name studentSrn districtId blockDistrictId schoolDistrictId schoolNameManual examType")
     .sort({ districtId: 1, blockDistrictId: 1, name: 1, studentSrn: 1 }).collation({ locale: "en", strength: 2 }).lean();
 
   if (!students.length) {
@@ -213,7 +176,7 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
   }
 
   const schoolIds = [...new Set(students.map(student => student.schoolDistrictId).filter(Boolean).map(String))];
-  const [centers, schoolPrefs, blockPrefs] = await Promise.all([
+  const [centers, schoolPrefs, blockPrefs, schools] = await Promise.all([
     ExaminationCenter.find({ isActive: true, examType })
       .sort({ districtName: 1, blockName: 1, examinationCenter: 1 }).lean(),
     schoolIds.length
@@ -222,9 +185,15 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     schoolIds.length
       ? BlockSchoolCenterPreference.find({ schoolId: { $in: schoolIds }, program: examType }).lean()
       : [],
+    schoolIds.length
+      ? School.find({ _id: { $in: schoolIds } }).select("_id schoolName").lean()
+      : [],
   ]);
 
-  const assignedCenterByStudent = buildRevisedAllocationPlan(students, centers, schoolPrefs, blockPrefs);
+  const schoolById = new Map(schools.map(school => [String(school._id), school]));
+  const assignedCenterByStudent = buildRevisedAllocationPlan(
+    students, centers, schoolPrefs, blockPrefs, schoolById
+  );
   const centerById = new Map(centers.map(center => [String(center._id), center]));
   const blockIds = [...new Set(students.map(student => String(student.blockDistrictId)).filter(Boolean))];
   const blocks = await Block.find({ _id: { $in: blockIds } }).select("_id blockId blockName").lean();
@@ -842,6 +811,92 @@ export const getAllocationReport = asyncHandler(async (req, res) => {
       a.school.localeCompare(b.school) || a.centers.localeCompare(b.centers));
 
 
+  // Separate revised version of the first-tab allocation:
+  // students with a valid preference keep that center, while each school without
+  // a valid preference is assigned as one indivisible group to its block's
+  // currently least-loaded active center.
+  const revisedAllocationCounts = new Map(centers.map(center => [String(center._id), 0]));
+  const revisedPendingByBlock = new Map();
+  for (const student of students) {
+    const schoolKey = student.schoolDistrictId ? String(student.schoolDistrictId) : "";
+    const preferredId = schoolCenter.get(schoolKey) || blockCenter.get(schoolKey);
+    if (preferredId && centerById.has(preferredId)) {
+      revisedAllocationCounts.set(
+        preferredId,
+        (revisedAllocationCounts.get(preferredId) || 0) + 1
+      );
+      continue;
+    }
+
+    const blockId = String(student.blockDistrictId || "");
+    const schoolIdentity = getSchoolIdentity(student);
+    if (!revisedPendingByBlock.has(blockId)) revisedPendingByBlock.set(blockId, new Map());
+    const schoolGroups = revisedPendingByBlock.get(blockId);
+    if (!schoolGroups.has(schoolIdentity.key)) {
+      schoolGroups.set(schoolIdentity.key, { school: schoolIdentity.school, students: [] });
+    }
+    schoolGroups.get(schoolIdentity.key).students.push(student);
+  }
+
+  for (const [blockId, schoolGroups] of revisedPendingByBlock) {
+    const blockCenters = centers.filter(center => String(center.blockId) === blockId);
+    if (!blockCenters.length) continue;
+
+    // Place larger schools first to keep the overall center loads as balanced as possible.
+    const orderedSchoolGroups = [...schoolGroups.values()].sort((a, b) =>
+      b.students.length - a.students.length || a.school.localeCompare(b.school)
+    );
+    for (const group of orderedSchoolGroups) {
+      const target = blockCenters.reduce((best, current) =>
+        (revisedAllocationCounts.get(String(current._id)) || 0) <
+          (revisedAllocationCounts.get(String(best._id)) || 0) ? current : best
+      );
+      const targetId = String(target._id);
+      revisedAllocationCounts.set(
+        targetId,
+        (revisedAllocationCounts.get(targetId) || 0) + group.students.length
+      );
+    }
+  }
+
+  const revisedAllocationRows = centers.map(center => ({
+    district: center.districtName || "",
+    block: center.blockName || "",
+    examinationCenter: center.examinationCenter || "",
+    examType,
+    capacity: Number(center.examinationCenterCapacity || 0),
+    studentsAllocation: revisedAllocationCounts.get(String(center._id)) || 0,
+  }));
+
+  const revisedAssignedTotal = revisedAllocationRows.reduce(
+    (sum, row) => sum + row.studentsAllocation, 0
+  );
+  if (students.length > revisedAssignedTotal) {
+    const blocksWithoutCenters = [...revisedPendingByBlock.keys()].filter(
+      blockId => !centers.some(center => String(center.blockId) === blockId)
+    );
+    if (blocksWithoutCenters.length) {
+      const missingBlocks = await Block.find({ _id: { $in: blocksWithoutCenters } })
+        .populate("districtId", "districtName").lean();
+      const missingBlockMap = new Map(missingBlocks.map(block => [String(block._id), block]));
+      for (const blockId of blocksWithoutCenters) {
+        const block = missingBlockMap.get(blockId);
+        const count = [...(revisedPendingByBlock.get(blockId)?.values() || [])]
+          .reduce((sum, group) => sum + group.students.length, 0);
+        revisedAllocationRows.push({
+          district: block?.districtId?.districtName || "",
+          block: block?.blockName || "",
+          examinationCenter: "No active center available in this block",
+          examType,
+          capacity: 0,
+          studentsAllocation: count,
+          unassigned: true,
+        });
+      }
+    }
+  }
+
+
   // Separate Excel-only allocation plan. The on-screen preview above remains unchanged.
   // Each center can receive its configured capacity plus 50 students before block-wide
   // equal distribution is used as a final fallback.
@@ -994,5 +1049,6 @@ export const getAllocationReport = asyncHandler(async (req, res) => {
     rows,
     schoolRows,
     excelAllocationRows,
+    revisedAllocationRows,
   }, "Allocation report fetched"));
 });

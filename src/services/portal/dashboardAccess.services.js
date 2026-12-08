@@ -1,6 +1,7 @@
 import { Role } from "../../models/portal/role.models.js";
 import { UserDashboardAccess } from "../../models/portal/userDashboardAccess.models.js";
 import { RoleDashboardAccess } from "../../models/portal/roleDashboardAccess.models.js";
+import { getEffectivePermissionCodes } from "./permission.service.js";
 
 export const getEffectiveDashboardAccess = async (user) => {
   if (!user) return [];
@@ -8,17 +9,23 @@ export const getEffectiveDashboardAccess = async (user) => {
   const role = await Role.findById(user.roleId).select("code").lean();
   if (role?.code === "ADMIN") return null; // null means unrestricted admin access
 
-  const [userAccess, roleAccess] = await Promise.all([
+  const [userAccess, roleAccess, permissionCodes] = await Promise.all([
     UserDashboardAccess.findOne({ userId: user._id }).select("dashboards").lean(),
     RoleDashboardAccess.findOne({ roleId: user.roleId }).select("dashboards").lean(),
+    getEffectivePermissionCodes(user._id, user.roleId),
   ]);
 
-  return [...new Set([...(roleAccess?.dashboards || []), ...(userAccess?.dashboards || [])])];
+  // Dashboard assignments and explicit page permissions both grant access.
+  return [...new Set([
+    ...(roleAccess?.dashboards || []),
+    ...(userAccess?.dashboards || []),
+    ...(permissionCodes || []),
+  ])];
 };
 
 export const hasEffectiveDashboardAccess = async (user, code) => {
   const access = await getEffectiveDashboardAccess(user);
-  return access === null || access.includes(code);
+  return access === null || access.includes(code) || (String(code || "").endsWith("_ALL_REGISTRATIONS") && access.includes("OFFICIAL_REGISTRATION_MANAGEMENT"));
 };
 
 export const getAllRegistrationDashboardCode = (examType) => {

@@ -644,6 +644,106 @@ export const exportAdminStudentsDataExcel = asyncHandler(async (req, res) => {
   res.send(buffer);
 });
 
+
+
+const ADMIN_BULK_UPDATE_FIELDS = [
+  "studentSrn", "rollNumber", "name", "fatherName", "motherName", "dob", "gender", "category", "aadhar", "mobile", "whatsapp", "houseNumber", "cityTownVillage", "addressBlock", "addressDistrict", "addressState", "districtId", "blockDistrictId", "schoolDistrictId", "schoolEntry", "schoolNameManual", "previousClassAnnualExamPercentage",
+];
+const ADMIN_BULK_REQUIRED_FIELDS = new Set(["studentSrn", "name", "fatherName", "dob", "gender", "category", "mobile", "districtId", "blockDistrictId"]);
+
+const getAdminBulkUpdateFilter = (body = {}) => {
+  const examType = String(body.examType || "").trim().toUpperCase();
+  if (!["MB", "HS100"].includes(examType)) throw new ApiError(400, "Please select a valid Exam Type.");
+  const filter = { examType, isActive: true };
+  for (const [value, field, label] of [
+    [body.districtId, "districtId", "district"],
+    [body.blockId, "blockDistrictId", "block"],
+    [body.schoolId, "schoolDistrictId", "school"],
+  ]) {
+    if (!value) continue;
+    if (!mongoose.Types.ObjectId.isValid(value)) throw new ApiError(400, `Invalid ${label} selected.`);
+    filter[field] = new mongoose.Types.ObjectId(value);
+  }
+  return { examType, filter };
+};
+
+export const downloadAdminBulkUpdateTemplate = asyncHandler(async (req, res) => {
+  const { filter, examType } = getAdminBulkUpdateFilter(req.body || {});
+  const fields = [...new Set((Array.isArray(req.body.fields) ? req.body.fields : []).map(String))];
+  if (!fields.length || fields.some((field) => !ADMIN_BULK_UPDATE_FIELDS.includes(field))) {
+    throw new ApiError(400, "Select at least one valid field to update.");
+  }
+  const students = await Student.find(filter).select(["_id", ...fields].join(" ")).sort({ _id: 1 }).lean();
+  const rows = students.map((student) => {
+    const row = { _id: String(student._id) };
+    for (const field of fields) {
+      const value = student[field];
+      row[field] = value instanceof Date ? value.toISOString().slice(0, 10) : (value ?? "");
+    }
+    return row;
+  });
+  const workbook = XLSX.utils.book_new();
+  const worksheet = XLSX.utils.json_to_sheet(rows, { header: ["_id", ...fields] });
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Update Students");
+  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${examType}_students_update_template.xlsx"`);
+  res.send(buffer);
+});
+
+export const uploadAdminBulkStudentUpdates = asyncHandler(async (req, res) => {
+  if (!req.file?.buffer) throw new ApiError(400, "Please upload the completed Excel template.");
+  const { filter, examType } = getAdminBulkUpdateFilter(req.body || {});
+  let fields;
+  try { fields = JSON.parse(req.body.fields || "[]"); } catch { throw new ApiError(400, "Invalid selected fields metadata."); }
+  fields = [...new Set((Array.isArray(fields) ? fields : []).map(String))];
+  if (!fields.length || fields.some((field) => !ADMIN_BULK_UPDATE_FIELDS.includes(field))) throw new ApiError(400, "Invalid selected fields.");
+
+  let workbook;
+  try { workbook = XLSX.read(req.file.buffer, { type: "buffer", cellDates: true }); }
+  catch { throw new ApiError(400, "Unable to read Excel file."); }
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  if (!sheet) throw new ApiError(400, "Excel worksheet is missing.");
+  const rows = XLSX.utils.sheet_to_json(sheet, { defval: "", raw: false });
+  if (!rows.length) throw new ApiError(400, "Excel file has no student rows.");
+  const operations = [];
+  const seen = new Set();
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const id = String(row._id || "").trim();
+    if (!mongoose.Types.ObjectId.isValid(id)) throw new ApiError(400, `Invalid or missing _id at Excel row ${index + 2}.`);
+    if (seen.has(id)) throw new ApiError(400, `Duplicate _id at Excel row ${index + 2}.`);
+    seen.add(id);
+    const set = {};
+    for (const field of fields) {
+      if (ADMIN_BULK_REQUIRED_FIELDS.has(field) && String(row[field] ?? "").trim() === "") {
+        throw new ApiError(400, `${field} cannot be blank at Excel row ${index + 2}.`);
+      }
+      let value = row[field];
+      if (typeof value === "string") value = value.trim();
+      if (value === "") value = null;
+      if (field === "dob" && value) {
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) throw new ApiError(400, `Invalid dob at Excel row ${index + 2}.`);
+        value = date;
+      }
+      if (field === "previousClassAnnualExamPercentage" && value !== null) {
+        value = Number(value);
+        if (!Number.isFinite(value) || value < 0 || value > 100) throw new ApiError(400, `Invalid previousClassAnnualExamPercentage at Excel row ${index + 2}.`);
+      }
+      if (["districtId", "blockDistrictId", "schoolDistrictId"].includes(field) && value) {
+        if (!mongoose.Types.ObjectId.isValid(String(value))) throw new ApiError(400, `Invalid ${field} at Excel row ${index + 2}.`);
+        value = new mongoose.Types.ObjectId(String(value));
+      }
+      if (field === "schoolEntry" && value && !["db", "manual"].includes(value)) throw new ApiError(400, `schoolEntry must be db or manual at Excel row ${index + 2}.`);
+      set[field] = value;
+    }
+    operations.push({ updateOne: { filter: { _id: new mongoose.Types.ObjectId(id), ...filter }, update: { $set: { ...set, updatedBy: req.user._id, updatedAt: new Date() } } } });
+  }
+  const result = await Student.bulkWrite(operations, { ordered: true });
+  res.json(new ApiResponse(200, { matchedCount: result.matchedCount || 0, modifiedCount: result.modifiedCount || 0, submittedRows: rows.length, examType }, "Bulk student updates completed successfully"));
+});
+
 export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) => {
   await assertRegistrationOpen(req.query.examType);
   const examType = getExam(req.query.examType).code;

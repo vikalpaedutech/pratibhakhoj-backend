@@ -28,6 +28,8 @@ import {
   exportPublicLevel1Dashboard,
   allRegistrationsDashboard,
   exportAdminStudentsDataExcel,
+  downloadAdminBulkUpdateTemplate,
+  uploadAdminBulkStudentUpdates,
   getAllRegistrationStudentForEdit,
   updateAllRegistrationStudent,
   deleteAllRegistrationStudent,
@@ -82,6 +84,8 @@ router.post(
 router.get("/", verifyJWT, listOfficialStudents);
 router.get("/dashboard", verifyJWT, dashboard);
 router.post("/admin-data/export", verifyJWT, requireAdmin, exportAdminStudentsDataExcel);
+router.post("/admin-bulk-update/template", verifyJWT, requireAdmin, downloadAdminBulkUpdateTemplate);
+router.post("/admin-bulk-update/upload", verifyJWT, requireAdmin, bulkUpload.single("file"), uploadAdminBulkStudentUpdates);
 router.get("/all-registrations/:examType", verifyJWT, allRegistrationsDashboard);
 router.get("/all-registrations/record/:id", verifyJWT, getAllRegistrationStudentForEdit);
 
