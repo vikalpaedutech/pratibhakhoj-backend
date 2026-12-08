@@ -18,32 +18,70 @@ import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 
+// In-memory generation progress and failure reports for the active application process.
+const admitCardGenerationJobs = new Map();
+const updateGenerationJob = (jobId, patch) => {
+  if (!jobId || !admitCardGenerationJobs.has(jobId)) return;
+  Object.assign(admitCardGenerationJobs.get(jobId), patch, { updatedAt: new Date().toISOString() });
+};
+
 export const listSchedules = asyncHandler(async (_req, res) => {
   const rows = await ExaminationSchedule.find().populate("districtId", "districtName districtId").sort({ examDate: 1 });
   res.json(new ApiResponse(200, rows, "Schedules fetched"));
 });
 export const saveSchedule = asyncHandler(async (req, res) => {
   const { examinationLevel, examType, examDate, districtId } = req.body;
-  if (!examinationLevel || !["MB", "HS100"].includes(examType) || !examDate || !mongoose.isValidObjectId(districtId)) {
+  const reportingTime = String(req.body.reportingTime || "").trim();
+  const examTime = String(req.body.examTime || "").trim();
+  if (!examinationLevel || !["MB", "HS100"].includes(examType) || !examDate || (!mongoose.isValidObjectId(districtId) && districtId !== "ALL")) {
     throw new ApiError(400, "examinationLevel, valid examType, examDate and districtId are required");
   }
-  const district = await District.findById(districtId);
-  if (!district) throw new ApiError(404, "District not found");
-  const row = await ExaminationSchedule.findOneAndUpdate(
-    { examinationLevel: String(examinationLevel).trim(), examType, districtId },
-    { $set: { examinationLevel: String(examinationLevel).trim(), examType, examDate: new Date(examDate), districtId, isActive: req.body.isActive !== false } },
+  if (reportingTime.length > 100 || examTime.length > 150) {
+    throw new ApiError(400, "Reporting Time must be 100 characters or fewer and Exam Time 150 characters or fewer");
+  }
+
+  const districts = districtId === "ALL"
+    ? await District.find().select("_id districtName districtId").lean()
+    : [await District.findById(districtId).select("_id districtName districtId").lean()];
+  if (!districts.length || districts.some((district) => !district)) throw new ApiError(404, "District not found");
+
+  const rows = await Promise.all(districts.map((district) => ExaminationSchedule.findOneAndUpdate(
+    { examinationLevel: String(examinationLevel).trim(), examType, districtId: district._id },
+    { $set: {
+      examinationLevel: String(examinationLevel).trim(),
+      examType,
+      examDate: new Date(examDate),
+      districtId: district._id,
+      reportingTime,
+      examTime,
+      isActive: req.body.isActive !== false,
+    } },
     { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
-  ).populate("districtId", "districtName districtId");
-  res.json(new ApiResponse(200, row, "Schedule saved"));
+  ).populate("districtId", "districtName districtId")));
+
+  res.json(new ApiResponse(200, districtId === "ALL" ? rows : rows[0], districtId === "ALL" ? `Schedule saved for ${rows.length} districts` : "Schedule saved"));
 });
 
 export const updateSchedule = asyncHandler(async (req, res) => {
   const { examinationLevel, examType, examDate, districtId } = req.body;
+  const reportingTime = String(req.body.reportingTime || "").trim();
+  const examTime = String(req.body.examTime || "").trim();
   if (!examinationLevel || !["MB", "HS100"].includes(examType) || !examDate || !mongoose.isValidObjectId(districtId)) {
     throw new ApiError(400, "examinationLevel, valid examType, examDate and districtId are required");
   }
+  if (reportingTime.length > 100 || examTime.length > 150) {
+    throw new ApiError(400, "Reporting Time must be 100 characters or fewer and Exam Time 150 characters or fewer");
+  }
   const row = await ExaminationSchedule.findByIdAndUpdate(req.params.id, {
-    $set: { examinationLevel: String(examinationLevel).trim(), examType, examDate: new Date(examDate), districtId, isActive: req.body.isActive !== false }
+    $set: {
+      examinationLevel: String(examinationLevel).trim(),
+      examType,
+      examDate: new Date(examDate),
+      districtId,
+      reportingTime,
+      examTime,
+      isActive: req.body.isActive !== false,
+    }
   }, { new: true, runValidators: true }).populate("districtId", "districtName districtId");
   if (!row) throw new ApiError(404, "Schedule not found");
   res.json(new ApiResponse(200, row, "Schedule updated"));
@@ -149,12 +187,21 @@ const buildRevisedAllocationPlan = (students, centers, schoolPrefs, blockPrefs, 
   return studentCenter;
 };
 
-export const generateAdmitCards = asyncHandler(async (req, res) => {
+const performAdmitCardGeneration = async (req, res) => {
   const { examType, examinationLevel = "L1", districtId = "ALL", blockId = "ALL" } = req.body;
   if (!["MB", "HS100"].includes(examType)) throw new ApiError(400, "Select a valid examType");
   if (!["L1", "L2", "L3"].includes(examinationLevel)) throw new ApiError(400, "Invalid examinationLevel");
   if (districtId !== "ALL" && !mongoose.isValidObjectId(districtId)) throw new ApiError(400, "Invalid district");
   if (blockId !== "ALL" && !mongoose.isValidObjectId(blockId)) throw new ApiError(400, "Invalid block");
+
+  const progressJobId = String(req.body.progressJobId || "");
+  if (progressJobId) {
+    admitCardGenerationJobs.set(progressJobId, {
+      jobId: progressJobId, status: "preparing", totalRegistrations: 0, processed: 0,
+      created: 0, updated: 0, skipped: 0, failed: 0, districts: [], failures: [],
+      startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+  }
 
   const scheduleQuery = { examType, examinationLevel, isActive: true };
   if (districtId !== "ALL") scheduleQuery.districtId = districtId;
@@ -170,10 +217,29 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     .sort({ districtId: 1, blockDistrictId: 1, name: 1, studentSrn: 1 }).collation({ locale: "en", strength: 2 }).lean();
 
   if (!students.length) {
+    updateGenerationJob(progressJobId, { status: "completed", totalRegistrations: 0, processed: 0 });
     return res.json(new ApiResponse(200, {
-      totalVerifiedStudents: 0, created: 0, updated: 0, skipped: 0,
-    }, "No verified students found for the selected scope"));
+      totalVerifiedStudents: 0, totalRegistrations: 0, created: 0, updated: 0, skipped: 0, failed: 0,
+    }, "No active students found for the selected scope"));
   }
+
+  const districtDocsForProgress = await District.find({
+    _id: { $in: [...new Set(students.map(student => String(student.districtId)).filter(Boolean))] }
+  }).select("_id districtName").lean();
+  const districtNameByIdForProgress = new Map(districtDocsForProgress.map(d => [String(d._id), d.districtName]));
+  const districtProgress = new Map();
+  for (const student of students) {
+    const id = String(student.districtId || "unknown");
+    if (!districtProgress.has(id)) districtProgress.set(id, {
+      districtId: id, districtName: districtNameByIdForProgress.get(id) || "Unknown District",
+      total: 0, processed: 0, allocated: 0, failed: 0,
+    });
+    districtProgress.get(id).total++;
+  }
+  updateGenerationJob(progressJobId, {
+    status: "processing", totalRegistrations: students.length,
+    districts: [...districtProgress.values()],
+  });
 
   const schoolIds = [...new Set(students.map(student => student.schoolDistrictId).filter(Boolean).map(String))];
   const [centers, schoolPrefs, blockPrefs, schools] = await Promise.all([
@@ -255,6 +321,17 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     }
     targets.push({ student, schedule, center, l1RollNumber, existing: existingByStudent.get(String(student._id)) });
   }
+  // Students excluded from the generation targets are already accounted for as skipped.
+  const targetStudentIds = new Set(targets.map(item => String(item.student._id)));
+  for (const student of students) {
+    if (targetStudentIds.has(String(student._id))) continue;
+    const districtRow = districtProgress.get(String(student.districtId || "unknown"));
+    if (districtRow) districtRow.processed++;
+  }
+  updateGenerationJob(progressJobId, {
+    status: "processing", processed: students.length - targets.length, skipped,
+    districts: [...districtProgress.values()],
+  });
 
   // Temporarily move existing roll numbers out of the unique index so that
   // name-order changes can safely swap/resequence numbers without duplicate-key conflicts.
@@ -268,40 +345,95 @@ export const generateAdmitCards = asyncHandler(async (req, res) => {
     })), { ordered: true });
   }
 
-  let created = 0, updated = 0;
+  let created = 0, updated = 0, failed = 0;
+  const failures = [];
+  let processed = students.length - targets.length;
   for (const item of targets) {
     const { student, schedule, center, l1RollNumber, existing } = item;
-    if (existing) {
-      const centerChanged = String(existing.L1ExaminationCenter) !== String(center._id);
-      const dateChanged = new Date(existing.L1ExaminationDate).getTime() !== new Date(schedule.examDate).getTime();
-      const rollChanged = String(existing.l1RollNumber || "") !== l1RollNumber;
-      await AdmitCard.updateOne({ _id: existing._id }, { $set: {
-        l1RollNumber,
-        L1ExaminationDistrict: student.districtId,
-        L1ExaminationBlock: student.blockDistrictId,
-        L1ExaminationCenter: center._id,
-        L1ExaminationDate: schedule.examDate,
-        ...(centerChanged || dateChanged || rollChanged ? { L1AdmitCardDownloaded: false } : {}),
-      } });
-      if (centerChanged || dateChanged || rollChanged) updated++;
-      else skipped++;
-      continue;
+    try {
+      if (existing) {
+        const centerChanged = String(existing.L1ExaminationCenter) !== String(center._id);
+        const dateChanged = new Date(existing.L1ExaminationDate).getTime() !== new Date(schedule.examDate).getTime();
+        const rollChanged = String(existing.l1RollNumber || "") !== l1RollNumber;
+        await AdmitCard.updateOne({ _id: existing._id }, { $set: {
+          l1RollNumber,
+          L1ExaminationDistrict: student.districtId,
+          L1ExaminationBlock: student.blockDistrictId,
+          L1ExaminationCenter: center._id,
+          L1ExaminationDate: schedule.examDate,
+          ...(centerChanged || dateChanged || rollChanged ? { L1AdmitCardDownloaded: false } : {}),
+        } });
+        if (centerChanged || dateChanged || rollChanged) updated++;
+        else skipped++;
+      } else {
+        await AdmitCard.create({
+          studentId: student._id, l1RollNumber,
+          L1ExaminationDistrict: student.districtId,
+          L1ExaminationBlock: student.blockDistrictId,
+          L1ExaminationCenter: center._id,
+          L1ExaminationDate: schedule.examDate, examType, examinationLevel,
+          L1AdmitCardDownloaded: false,
+        });
+        created++;
+      }
+      const districtRow = districtProgress.get(String(student.districtId || "unknown"));
+      if (districtRow) districtRow.allocated++;
+    } catch (error) {
+      failed++;
+      failures.push({
+        studentId: String(student._id), studentSrn: student.studentSrn || "",
+        studentName: student.name || "", district: districtNameByIdForProgress.get(String(student.districtId)) || "",
+        rollNumber: l1RollNumber || "", center: center?.examinationCenter || "",
+        error: error?.message || "Unknown error",
+      });
+      const districtRow = districtProgress.get(String(student.districtId || "unknown"));
+      if (districtRow) districtRow.failed++;
+    } finally {
+      processed++;
+      const districtRow = districtProgress.get(String(student.districtId || "unknown"));
+      if (districtRow) districtRow.processed++;
+      updateGenerationJob(progressJobId, {
+        status: "processing", processed, created, updated, skipped, failed,
+        districts: [...districtProgress.values()], failures,
+      });
     }
-
-    await AdmitCard.create({
-      studentId: student._id, l1RollNumber,
-      L1ExaminationDistrict: student.districtId,
-      L1ExaminationBlock: student.blockDistrictId,
-      L1ExaminationCenter: center._id,
-      L1ExaminationDate: schedule.examDate, examType, examinationLevel,
-      L1AdmitCardDownloaded: false,
-    });
-    created++;
   }
 
+
+  updateGenerationJob(progressJobId, {
+    status: "completed", processed, created, updated, skipped, failed,
+    districts: [...districtProgress.values()], failures,
+    completedAt: new Date().toISOString(),
+  });
   res.json(new ApiResponse(200, {
-    totalVerifiedStudents: students.length, created, updated, skipped,
-  }, "Admit card generation completed using block-center sequence and name-wise roll numbering"));
+    totalVerifiedStudents: students.length, totalRegistrations: students.length,
+    created, updated, skipped, failed, progressJobId,
+  }, "Admit card generation completed using revised school-wise allocation and name-wise roll numbering"));
+};
+
+// Start generation as a background task so reverse-proxy/browser request timeouts
+// cannot interrupt the admin UI while MongoDB work continues. Progress is read via
+// the dedicated polling endpoint until the job reaches completed/failed.
+export const generateAdmitCards = asyncHandler(async (req, res) => {
+  const progressJobId = String(req.body.progressJobId || "");
+  if (!progressJobId) throw new ApiError(400, "progressJobId is required");
+  admitCardGenerationJobs.set(progressJobId, {
+    jobId: progressJobId, status: "preparing", totalRegistrations: 0, processed: 0,
+    created: 0, updated: 0, skipped: 0, failed: 0, districts: [], failures: [],
+    startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+
+  const work = performAdmitCardGeneration(req, { json: () => undefined }).catch((error) => {
+    updateGenerationJob(progressJobId, {
+      status: "failed",
+      error: error?.message || "Admit card generation failed",
+      completedAt: new Date().toISOString(),
+    });
+  });
+  // Keep a reference on the job object for process-local lifecycle visibility.
+  const job = admitCardGenerationJobs.get(progressJobId);
+  if (job) job.task = work;
+  res.json(new ApiResponse(202, { progressJobId, status: "started" }, "Admit card generation started"));
 });
 
 export const listAdmitCards = asyncHandler(async (req, res) => {
@@ -430,21 +562,42 @@ const __dirname = path.dirname(__filename);
 const findPublicAdmitCard = async (srn) => {
   const normalized = String(srn || "").trim();
   if (!/^\d{10}$/.test(normalized)) throw new ApiError(400, "Please enter a valid 10-digit SRN");
-  const student = await Student.findOne({ studentSrn: normalized, examType: "HS100" })
+  const matchingStudents = await Student.find({ studentSrn: normalized })
     .populate("districtId", "districtName")
     .populate("blockDistrictId", "blockName")
     .populate("schoolDistrictId", "schoolName")
     .lean();
-  if (!student) throw new ApiError(404, "No Haryana Super 100 registration found for this SRN");
+  if (!matchingStudents.length) throw new ApiError(404, "No student registration found for this SRN");
+  // If an SRN exists in more than one exam stream, prefer the live HS100 Class 10
+  // registration; otherwise identify MB/Class 8 and show the coming-soon notice.
+  const student = matchingStudents.find(row => row.examType === "HS100" && Number(row.classOfStudent) === 10)
+    || matchingStudents.find(row => row.examType === "MB" || Number(row.classOfStudent) === 8)
+    || matchingStudents[0];
+
+  // Public admit-card access is currently enabled only for HS100 Class 10.
+  // MB/Class 8 registrations receive a clear availability notice instead.
+  if (student.examType === "MB" || Number(student.classOfStudent) === 8) {
+    return { student, card: null, notLive: true };
+  }
+  if (student.examType !== "HS100" || Number(student.classOfStudent) !== 10) {
+    throw new ApiError(404, "No Haryana Super 100 Class 10 registration found for this SRN");
+  }
   const card = await AdmitCard.findOne({ studentId: student._id, examType: "HS100", examinationLevel: "L1" })
     .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode")
     .lean();
   if (!card) throw new ApiError(404, "Your L1 admit card has not been generated yet. Please contact your school.");
-  return { student, card };
+  return { student, card, notLive: false };
 };
 
 export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card } = await findPublicAdmitCard(req.body.srn);
+  const { student, card, notLive } = await findPublicAdmitCard(req.body.srn);
+  if (notLive) {
+    return res.json(new ApiResponse(200, {
+      notLive: true, srn: student.studentSrn, examType: student.examType,
+      classOfStudent: student.classOfStudent,
+      message: "MB admit card will be live soon.",
+    }, "MB admit card will be live soon"));
+  }
   res.json(new ApiResponse(200, {
     srn: student.studentSrn, name: student.name, fatherName: student.fatherName,
     examType: card.examType, rollNumber: card.l1RollNumber,
@@ -646,7 +799,8 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
 };
 
 export const previewPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card } = await findPublicAdmitCard(req.params.srn);
+  const { student, card, notLive } = await findPublicAdmitCard(req.params.srn);
+  if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
   const buffer = await buildHs100AdmitCardPdf(student, card);
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `inline; filename="${student.studentSrn}_HS100_L1AdmitCard.pdf"`);
@@ -654,7 +808,8 @@ export const previewPublicHs100AdmitCard = asyncHandler(async (req, res) => {
 });
 
 export const downloadPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card } = await findPublicAdmitCard(req.params.srn);
+  const { student, card, notLive } = await findPublicAdmitCard(req.params.srn);
+  if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
   const buffer = await buildHs100AdmitCardPdf(student, card);
   await AdmitCard.updateOne({ _id: card._id }, { $set: { L1AdmitCardDownloaded: true } });
   const filename = `${student.studentSrn}_${card.examType.toLowerCase()}_l1admitcard.pdf`;
@@ -663,6 +818,30 @@ export const downloadPublicHs100AdmitCard = asyncHandler(async (req, res) => {
   res.send(buffer);
 });
 
+
+export const getAdmitCardGenerationProgress = asyncHandler(async (req, res) => {
+  const job = admitCardGenerationJobs.get(String(req.params.jobId));
+  if (!job) throw new ApiError(404, "Generation progress not found or expired");
+  const { task, ...publicJob } = job;
+  res.json(new ApiResponse(200, publicJob, "Generation progress fetched"));
+});
+
+export const exportAdmitCardGenerationFailures = asyncHandler(async (req, res) => {
+  const job = admitCardGenerationJobs.get(String(req.params.jobId));
+  if (!job) throw new ApiError(404, "Generation report not found or expired");
+  const rows = (job.failures || []).map((failure, index) => ({
+    "S. No.": index + 1, "Student ID": failure.studentId, "Student SRN": failure.studentSrn,
+    "Student Name": failure.studentName, District: failure.district,
+    "Roll Number": failure.rollNumber, "Assigned Center": failure.center, "Failure Reason": failure.error,
+  }));
+  const worksheet = XLSX.utils.json_to_sheet(rows.length ? rows : [{ Message: "No failed entries" }]);
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Failed Entries");
+  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="admit-card-generation-failures-${job.jobId}.xlsx"`);
+  res.send(buffer);
+});
 
 // Allocation preview used by the admin report. Includes every active student,
 // irrespective of verification status, and does not create/update admit cards.
