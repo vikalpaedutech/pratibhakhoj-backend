@@ -466,53 +466,43 @@ export const exportGeneratedAdmitCards = asyncHandler(async (req, res) => {
   if (req.query.districtId && mongoose.isValidObjectId(req.query.districtId)) query.L1ExaminationDistrict = req.query.districtId;
   if (req.query.blockId && mongoose.isValidObjectId(req.query.blockId)) query.L1ExaminationBlock = req.query.blockId;
 
-  let cards = await AdmitCard.find(query)
-    .populate({
-      path: "studentId",
-      select: "studentSrn districtId blockDistrictId schoolDistrictId",
-      populate: [
-        { path: "districtId", select: "districtName" },
-        { path: "blockDistrictId", select: "blockName" },
-        { path: "schoolDistrictId", select: "schoolName" },
-      ],
-    })
-    .populate("L1ExaminationCenter", "examinationCenter districtName blockName")
-    .sort({ createdAt: 1 })
-    .lean();
+  const headers = ["_id", "l1RollNumber", "studentSrn", "name", "fatherName", "district", "block", "school", "examination center", "exam center code", "examinationdistrict", "examinationblock"];
+  // Cursor-based export avoids loading every district's admit cards in one Mongo query.
+  const cursor = AdmitCard.find(query)
+    .select("_id l1RollNumber studentId L1ExaminationCenter L1ExaminationDistrict L1ExaminationBlock")
+    .populate({ path: "studentId", select: "studentSrn name fatherName districtId blockDistrictId schoolDistrictId schoolNameManual", populate: [
+      { path: "districtId", select: "districtName" }, { path: "blockDistrictId", select: "blockName" }, { path: "schoolDistrictId", select: "schoolName" }
+    ] })
+    .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode")
+    .populate("L1ExaminationDistrict", "districtName")
+    .populate("L1ExaminationBlock", "blockName")
+    .sort({ createdAt: 1 }).lean().cursor({ batchSize: 500 });
 
-  if (req.query.schoolId && mongoose.isValidObjectId(req.query.schoolId)) {
-    cards = cards.filter(card => String(card.studentId?.schoolDistrictId?._id || "") === String(req.query.schoolId));
-  }
-
-  const headers = [
-    "srn", "rollnumber", "district", "block", "school", "exam center",
-    "examcenterdistrict", "examcenterblock", "examtype", "examinationlevel", "exam date",
-  ];
-  const rows = cards.map(card => [
-    card.studentId?.studentSrn || "",
-    card.l1RollNumber || "",
-    card.studentId?.districtId?.districtName || "",
-    card.studentId?.blockDistrictId?.blockName || "",
-    card.studentId?.schoolDistrictId?.schoolName || "",
-    card.L1ExaminationCenter?.examinationCenter || "",
-    card.L1ExaminationCenter?.districtName || "",
-    card.L1ExaminationCenter?.blockName || "",
-    card.examType || "",
-    card.examinationLevel || "",
-    card.L1ExaminationDate ? new Date(card.L1ExaminationDate).toLocaleDateString("en-GB", { timeZone: "Asia/Kolkata" }) : "",
-  ]);
+  const rows = [];
+  const schoolFilter = req.query.schoolId && mongoose.isValidObjectId(req.query.schoolId) ? String(req.query.schoolId) : "";
+  try {
+    for await (const card of cursor) {
+      const student = card.studentId || {};
+      if (schoolFilter && String(student.schoolDistrictId?._id || "") !== schoolFilter) continue;
+      const center = card.L1ExaminationCenter || {};
+      rows.push([
+        String(card._id || ""), card.l1RollNumber || "", student.studentSrn || "", student.name || "", student.fatherName || "",
+        student.districtId?.districtName || "", student.blockDistrictId?.blockName || "",
+        student.schoolDistrictId?.schoolName || student.schoolNameManual || "", center.examinationCenter || "",
+        center.examinationCenterCode || "", card.L1ExaminationDistrict?.districtName || "", card.L1ExaminationBlock?.blockName || ""
+      ]);
+    }
+  } finally { await cursor.close().catch(() => {}); }
 
   const workbook = XLSX.utils.book_new();
   const worksheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-  worksheet["!cols"] = headers.map((header, index) => ({
-    wch: Math.max(header.length + 2, ...rows.slice(0, 500).map(row => String(row[index] ?? "").length + 2), 12),
-  }));
-  worksheet["!autofilter"] = { ref: `A1:K${Math.max(rows.length + 1, 1)}` };
+  worksheet["!cols"] = headers.map((header, index) => ({ wch: Math.min(40, Math.max(header.length + 2, ...rows.slice(0, 500).map(row => String(row[index] ?? "").length + 2), 12)) }));
+  worksheet["!autofilter"] = { ref: `A1:L${Math.max(rows.length + 1, 1)}` };
   XLSX.utils.book_append_sheet(workbook, worksheet, "Generated Admit Cards");
-  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
-
+  const buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx", compression: true });
   res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   res.setHeader("Content-Disposition", 'attachment; filename="generated-admit-cards-report.xlsx"');
+  res.setHeader("Content-Length", buffer.length);
   res.send(buffer);
 });
 
