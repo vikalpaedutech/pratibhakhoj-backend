@@ -684,7 +684,7 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
     ["District", `${student.districtId?.districtName || ""} (${student.districtId?.districtId || ""})`],
     ["Block", `${student.blockDistrictId?.blockName || ""} (${student.blockDistrictId?.blockId || ""})`],
     ["Examination Centre", `${card.L1ExaminationCenter?.examinationCenter || ""} (${card.L1ExaminationCenter?.examinationCenterCode || ""}), ${card.L1ExaminationCenter?.blockName || ""}`],
-  ];
+  ].map(([label, value]) => [label, String(value ?? "").trim().toUpperCase()]);
 
   // A4 layout: the table grows horizontally for longer examination-centre
   // names, while the photograph placeholder remains passport size (35 x 45 mm).
