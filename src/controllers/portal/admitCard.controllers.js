@@ -553,8 +553,8 @@ const findPublicAdmitCard = async (srn) => {
   const normalized = String(srn || "").trim();
   if (!/^\d{10}$/.test(normalized)) throw new ApiError(400, "Please enter a valid 10-digit SRN");
   const matchingStudents = await Student.find({ studentSrn: normalized })
-    .populate("districtId", "districtName")
-    .populate("blockDistrictId", "blockName")
+    .populate("districtId", "districtName districtId")
+    .populate("blockDistrictId", "blockName blockId")
     .populate("schoolDistrictId", "schoolName")
     .lean();
   if (!matchingStudents.length) throw new ApiError(404, "No student registration found for this SRN");
@@ -573,7 +573,7 @@ const findPublicAdmitCard = async (srn) => {
     throw new ApiError(404, "No Haryana Super 100 Class 10 registration found for this SRN");
   }
   const card = await AdmitCard.findOne({ studentId: student._id, examType: "HS100", examinationLevel: "L1" })
-    .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode")
+    .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode blockName")
     .lean();
   if (!card) throw new ApiError(404, "Your L1 admit card has not been generated yet. Please contact your school.");
   return { student, card, notLive: false };
@@ -681,9 +681,9 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
     ["Exam Roll Number", card.l1RollNumber],
     ["Aadhar Number", student.aadhar || student.aadhaar || student.aadhaarNumber || ""],
     ["Mobile Number", student.mobile || student.personalContact || student.parentContact || ""],
-    ["District", student.districtId?.districtName || ""],
-    ["Block", student.blockDistrictId?.blockName || ""],
-    ["Examination Centre", card.L1ExaminationCenter?.examinationCenter || ""],
+    ["District", `${student.districtId?.districtName || ""} (${student.districtId?.districtId || ""})`],
+    ["Block", `${student.blockDistrictId?.blockName || ""} (${student.blockDistrictId?.blockId || ""})`],
+    ["Examination Centre", `${card.L1ExaminationCenter?.examinationCenter || ""} (${card.L1ExaminationCenter?.examinationCenterCode || ""}), ${card.L1ExaminationCenter?.blockName || ""}`],
   ];
 
   // A4 layout: the table grows horizontally for longer examination-centre
