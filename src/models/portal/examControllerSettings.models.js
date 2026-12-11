@@ -16,6 +16,14 @@ const schema = new Schema({
   ] },
   examActive: { type: Boolean, default: true },
   landingMessage: { type: String, trim: true, default: "Registrations coming soon" },
+  dashboardAdmitCardControls: {
+    MB_DISTRICT: { enabled: { type: Boolean, default: false } },
+    MB_BLOCK_SCHOOL: { enabled: { type: Boolean, default: false } },
+    MB_SCHOOL: { enabled: { type: Boolean, default: false } },
+    HS100_DISTRICT: { enabled: { type: Boolean, default: false } },
+    HS100_BLOCK_SCHOOL: { enabled: { type: Boolean, default: false } },
+    HS100_SCHOOL: { enabled: { type: Boolean, default: false } },
+  },
   admitCardControls: {
     MB: { enabled: { type: Boolean, default: false } },
     HS100: { enabled: { type: Boolean, default: false } },

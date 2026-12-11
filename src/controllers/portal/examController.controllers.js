@@ -36,6 +36,7 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
   res.json(new ApiResponse(200, {
     examActive: settings.examActive !== false,
     landingMessage: settings.landingMessage || "Registrations coming soon",
+    dashboardAdmitCardControls: Object.fromEntries(["MB_DISTRICT", "MB_BLOCK_SCHOOL", "MB_SCHOOL", "HS100_DISTRICT", "HS100_BLOCK_SCHOOL", "HS100_SCHOOL"].map((key) => [key, { enabled: settings.dashboardAdmitCardControls?.[key]?.enabled === true }])),
     admitCardControls: {
       MB: { enabled: settings.admitCardControls?.MB?.enabled === true },
       HS100: { enabled: settings.admitCardControls?.HS100?.enabled === true },
@@ -64,6 +65,15 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
       const enabled = req.body.admitCardControls[code]?.enabled;
       if (typeof enabled !== "boolean") throw new ApiError(400, `${code} admit-card status must be true or false`);
       updates[`admitCardControls.${code}.enabled`] = enabled;
+    }
+  }
+  if (req.body.dashboardAdmitCardControls !== undefined) {
+    if (!req.body.dashboardAdmitCardControls || typeof req.body.dashboardAdmitCardControls !== "object" || Array.isArray(req.body.dashboardAdmitCardControls)) throw new ApiError(400, "Dashboard admit-card controls must be an object");
+    for (const key of ["MB_DISTRICT", "MB_BLOCK_SCHOOL", "MB_SCHOOL", "HS100_DISTRICT", "HS100_BLOCK_SCHOOL", "HS100_SCHOOL"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.dashboardAdmitCardControls, key)) continue;
+      const enabled = req.body.dashboardAdmitCardControls[key]?.enabled;
+      if (typeof enabled !== "boolean") throw new ApiError(400, `${key} admit-card status must be true or false`);
+      updates[`dashboardAdmitCardControls.${key}.enabled`] = enabled;
     }
   }
   if (req.body.registrationControls !== undefined) {

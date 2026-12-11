@@ -1,25 +1,9 @@
-import { District } from "../../models/portal/district.models.js";
-import { Block } from "../../models/portal/block.models.js";
-import { School } from "../../models/portal/school.models.js";
 import { Role } from "../../models/portal/role.models.js";
 import { User } from "../../models/portal/user.models.js";
 import { UserRegionAccess } from "../../models/portal/userRegionAccess.models.js";
 import { Permission } from "../../models/portal/permission.models.js";
 import { VisitForm } from "../../models/portal/visitForm.models.js";
 import { db } from "../../db/index.js";
-
-const DUMMY = {
-  district: { districtId: "DUMMY-001", districtName: "Dummy District" },
-  blocks: [
-    { blockId: "BLK-001", blockName: "Dummy Block 1" },
-    { blockId: "BLK-002", blockName: "Dummy Block 2" },
-  ],
-  schools: [
-    { schoolCode: "SCH-001", schoolName: "Dummy Government School 1", blockId: "BLK-001" },
-    { schoolCode: "SCH-002", schoolName: "Dummy Government School 2", blockId: "BLK-001" },
-    { schoolCode: "SCH-003", schoolName: "Dummy Government School 3", blockId: "BLK-002" },
-  ],
-};
 
 const ROLE_SEED = [
   ["ACI", "ACI"],
@@ -101,49 +85,6 @@ export const seedAdmin = async () => {
 
   console.log("Admin created successfully.");
   return admin;
-};
-
-export const seedDummyRegions = async () => {
-  const district = await District.findOneAndUpdate(
-    { districtId: DUMMY.district.districtId },
-    { $set: { districtName: DUMMY.district.districtName, isActive: true } },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
-  );
-
-  const blockMap = new Map();
-
-  for (const item of DUMMY.blocks) {
-    const block = await Block.findOneAndUpdate(
-      { districtId: district._id, blockId: item.blockId },
-      {
-        $set: {
-          districtId: district._id,
-          blockName: item.blockName,
-          isActive: true,
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-
-    blockMap.set(item.blockId, block);
-  }
-
-  for (const item of DUMMY.schools) {
-    const block = blockMap.get(item.blockId);
-
-    await School.findOneAndUpdate(
-      { schoolCode: item.schoolCode },
-      {
-        $set: {
-          schoolName: item.schoolName,
-          districtId: district._id,
-          blockId: block._id,
-          isActive: true,
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-  }
 };
 
 
@@ -229,10 +170,9 @@ export const seedData = async () => {
   await seedRoles();
   await seedPermissions();
   await seedAdmin();
-  await seedDummyRegions();
   await migrateSchoolVisitForms();
 
   console.log(
-    "Seed complete: users, roles, districts, blocks, schools. No external ERP data is imported."
+    "Seed complete: roles, permissions and admin account. Dummy districts, blocks and schools are not seeded."
   );
 };

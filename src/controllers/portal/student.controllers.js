@@ -3,6 +3,7 @@ import XLSX from "xlsx";
 
 import { Student } from "../../models/portal/student.models.js";
 import { AdmitCard } from "../../models/portal/admitCard.models.js";
+import { ExamControllerSettings } from "../../models/portal/examControllerSettings.models.js";
 import { StudentLog } from "../../models/portal/studentLog.models.js";
 import { School } from "../../models/portal/school.models.js";
 import { District } from "../../models/portal/district.models.js";
@@ -1722,7 +1723,7 @@ export const publicLevel1DistrictBlockDashboard = asyncHandler(async (req, res) 
   }
   const result = districts.map(district => {
     const districtBlocks = (blockRowsByDistrict.get(String(district._id)) || []).sort((a,b) => b.count-a.count || a.blockName.localeCompare(b.blockName));
-    return { _id: district._id, districtName: district.districtName, count: districtBlocks.reduce((sum,row)=>sum+row.count,0), blocks: districtBlocks };
+    return { _id: district._id, districtName: district.districtName, count: districtBlocks.reduce((sum,row)=>sum+row.count,0), admitCardDownloads: districtBlocks.reduce((sum,row)=>sum+row.admitCardDownloads,0), blocks: districtBlocks };
   }).sort((a,b)=>b.count-a.count || a.districtName.localeCompare(b.districtName));
   res.json(new ApiResponse(200, {
     examType, selectedDistrictId: districtId || "", totalRegistrations: result.reduce((sum,row)=>sum+row.count,0), districts: result,
@@ -1771,7 +1772,7 @@ export const publicLevel1BlockSchoolDashboard = asyncHandler(async (req, res) =>
       .filter(school => countThreshold === null || school.count <= countThreshold)
       .sort((a,b)=>b.count-a.count || a.schoolName.localeCompare(b.schoolName));
     return { _id:block._id, districtId:block.districtId, blockName:block.blockName,
-      count:blockSchools.reduce((sum,school)=>sum+school.count,0), schools:blockSchools };
+      count:blockSchools.reduce((sum,school)=>sum+school.count,0), admitCardDownloads:blockSchools.reduce((sum,school)=>sum+school.admitCardDownloads,0), schools:blockSchools };
   }).sort((a,b)=>b.count-a.count || a.blockName.localeCompare(b.blockName));
 
   res.json(new ApiResponse(200, {
@@ -1792,6 +1793,9 @@ export const exportPublicLevel1Dashboard = asyncHandler(async (req, res) => {
   const view = String(req.query.view || "district-block");
   if (!["district-block", "block-school", "district-wise"].includes(view)) throw new ApiError(400, "Invalid dashboard export type");
   if (view !== "district-wise") await requireDashboardExportAccess(req, examType, view);
+  const dashboardSettings = await ExamControllerSettings.findOne({ key: "global" }).select("dashboardAdmitCardControls").lean();
+  const controlKey = `${examType}_${view === "block-school" ? "BLOCK_SCHOOL" : "DISTRICT"}`;
+  const includeAdmitCardDownloads = dashboardSettings?.dashboardAdmitCardControls?.[controlKey]?.enabled === true;
 
   if (view === "district-wise") {
     const [districts, registrationCounts] = await Promise.all([
@@ -1802,8 +1806,16 @@ export const exportPublicLevel1Dashboard = asyncHandler(async (req, res) => {
       ]),
     ]);
     const counts = new Map(registrationCounts.map(item => [String(item._id), item.count]));
+    const districtDownloads = includeAdmitCardDownloads ? await AdmitCard.aggregate([
+      { $match: { examType, examinationLevel: "L1", L1AdmitCardDownloaded: true } },
+      { $lookup: { from: "students", localField: "studentId", foreignField: "_id", as: "student" } },
+      { $unwind: "$student" },
+      { $match: { "student.isActive": true, "student.examinationLevel": 1, "student.examType": examType } },
+      { $group: { _id: "$student.districtId", count: { $sum: 1 } } },
+    ]) : [];
+    const downloadCounts = new Map(districtDownloads.map(item => [String(item._id), item.count]));
     const rows = districts
-      .map(district => ({ District: district.districtName, Count: counts.get(String(district._id)) || 0 }))
+      .map(district => ({ District: district.districtName, Count: counts.get(String(district._id)) || 0, ...(includeAdmitCardDownloads ? { "Admit Card Downloads": downloadCounts.get(String(district._id)) || 0 } : {}) }))
       .sort((a, b) => b.Count - a.Count || a.District.localeCompare(b.District))
       .map((row, index) => ({ "#": index + 1, ...row }));
     const worksheet = XLSX.utils.json_to_sheet(rows);
@@ -1869,7 +1881,8 @@ export const exportPublicLevel1Dashboard = asyncHandler(async (req, res) => {
       .map((row,index)=>({"#":index+1,...row}));
     filename=`${examType}_block_school_report.xlsx`;
   }
-  // Add L1 admit-card download counts to the existing dashboard exports.
+  // Include L1 admit-card download counts only when the matching dashboard toggle is enabled.
+  if (includeAdmitCardDownloads) {
   const downloadedRows = await AdmitCard.aggregate([
     { $match: { examType, examinationLevel: "L1", L1AdmitCardDownloaded: true } },
     { $lookup: { from: "students", localField: "studentId", foreignField: "_id", as: "student" } },
@@ -1894,11 +1907,12 @@ export const exportPublicLevel1Dashboard = asyncHandler(async (req, res) => {
     const byName = new Map(schoolsForExport.map(school => { const block = blockById.get(String(school.blockId)); return [`${districtById.get(String(block?.districtId)) || "-"}:${block?.blockName || "-"}:${school.schoolName}`, downloadedBySchool.get(`${String(school.blockId)}:${String(school._id)}`) || 0]; }));
     rows = rows.map(row => ({ ...row, "Admit Card Downloads": byName.get(`${row.District}:${row.Block}:${row.School}`) || 0 }));
   } else {
-    const blocksForExport = await Block.find({ isActive: true, ...(districtId ? { districtId } : {}) }).select("_id blockName").lean();
+    const blocksForExport = await Block.find({ isActive: true, ...(districtId ? { districtId } : {}) }).select("_id blockName districtId").lean();
     const districtRows = await District.find({ _id: { $in: blocksForExport.map(block => block.districtId) } }).select("_id districtName").lean();
     const districtNames = new Map(districtRows.map(district => [String(district._id), district.districtName]));
     const byName = new Map(blocksForExport.map(block => [`${districtNames.get(String(block.districtId)) || "-"}:${block.blockName}`, downloadedByBlock.get(String(block._id)) || 0]));
     rows = rows.map(row => ({ ...row, "Admit Card Downloads": byName.get(`${row.District}:${row.Block}`) || 0 }));
+  }
   }
   const worksheet=XLSX.utils.json_to_sheet(rows);
   const workbook=XLSX.utils.book_new();
