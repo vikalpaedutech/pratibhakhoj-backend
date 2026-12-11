@@ -447,6 +447,13 @@ const requireAllRegistrationDashboardAccess = async (req, examType) => {
   }
 };
 
+const assertRegistrationOpenForAuthorizedEdit = async (req, examType) => {
+  // Permission to the corresponding /official/registrations/MB or HS100 page
+  // is the only non-admin exception to the registration-closed restriction.
+  if (await hasAllRegistrationAccess(req.user, examType)) return;
+  await assertRegistrationOpen(examType);
+};
+
 const normalizeObjectIdUpdateFields = (update) => {
   const normalized = { ...update };
   for (const field of ["districtId", "blockDistrictId", "schoolDistrictId"]) {
@@ -746,9 +753,11 @@ export const uploadAdminBulkStudentUpdates = asyncHandler(async (req, res) => {
 });
 
 export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) => {
-  await assertRegistrationOpen(req.query.examType);
   const examType = getExam(req.query.examType).code;
   await requireAllRegistrationDashboardAccess(req, examType);
+  // All-registration users with the MB/HS100 page permission can continue
+  // editing existing records even after public registration has closed.
+  await assertRegistrationOpenForAuthorizedEdit(req, examType);
 
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) throw new ApiError(400, "Invalid student ID");
   const student = await Student.findOne({
@@ -773,9 +782,9 @@ export const getAllRegistrationStudentForEdit = asyncHandler(async (req, res) =>
 });
 
 export const updateAllRegistrationStudent = asyncHandler(async (req, res) => {
-  await assertRegistrationOpen(req.query.examType || req.body.examType);
   const examType = getExam(req.query.examType || req.body.examType).code;
   await requireAllRegistrationDashboardAccess(req, examType);
+  await assertRegistrationOpenForAuthorizedEdit(req, examType);
 
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) throw new ApiError(400, "Invalid student ID");
 

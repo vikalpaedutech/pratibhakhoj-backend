@@ -572,15 +572,21 @@ const findPublicAdmitCard = async (srn) => {
   if (student.examType !== "HS100" || Number(student.classOfStudent) !== 10) {
     throw new ApiError(404, "No Haryana Super 100 Class 10 registration found for this SRN");
   }
+
+  const verificationStatus = String(student.verificationStatus || (student.isVerified ? "Verified" : "Pending"));
+  if (verificationStatus !== "Verified") {
+    return { student, card: null, notLive: false, verificationStatus };
+  }
+
   const card = await AdmitCard.findOne({ studentId: student._id, examType: "HS100", examinationLevel: "L1" })
     .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode blockName")
     .lean();
   if (!card) throw new ApiError(404, "Your L1 admit card has not been generated yet. Please contact your school.");
-  return { student, card, notLive: false };
+  return { student, card, notLive: false, verificationStatus };
 };
 
 export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive } = await findPublicAdmitCard(req.body.srn);
+  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.body.srn);
   if (notLive) {
     return res.json(new ApiResponse(200, {
       notLive: true, srn: student.studentSrn, examType: student.examType,
@@ -588,6 +594,18 @@ export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
       message: "MB admit card will be live soon.",
     }, "MB admit card will be live soon"));
   }
+  if (verificationStatus !== "Verified") {
+    const message = verificationStatus === "Rejected"
+      ? "Your Form is rejected. You can't download your admit card."
+      : "Your Verification is pending.";
+    return res.json(new ApiResponse(200, {
+      verificationStatus,
+      verificationBlocked: true,
+      srn: student.studentSrn,
+      message,
+    }, message));
+  }
+
   res.json(new ApiResponse(200, {
     srn: student.studentSrn, name: student.name, fatherName: student.fatherName,
     examType: card.examType, rollNumber: card.l1RollNumber,
@@ -789,8 +807,13 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
 };
 
 export const previewPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive } = await findPublicAdmitCard(req.params.srn);
+  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.params.srn);
   if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
+  if (verificationStatus !== "Verified") {
+    throw new ApiError(403, verificationStatus === "Rejected"
+      ? "Your Form is rejected. You can't download your admit card."
+      : "Your Verification is pending.");
+  }
   const buffer = await buildHs100AdmitCardPdf(student, card);
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `inline; filename="${student.studentSrn}_HS100_L1AdmitCard.pdf"`);
@@ -798,8 +821,13 @@ export const previewPublicHs100AdmitCard = asyncHandler(async (req, res) => {
 });
 
 export const downloadPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive } = await findPublicAdmitCard(req.params.srn);
+  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.params.srn);
   if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
+  if (verificationStatus !== "Verified") {
+    throw new ApiError(403, verificationStatus === "Rejected"
+      ? "Your Form is rejected. You can't download your admit card."
+      : "Your Verification is pending.");
+  }
   const buffer = await buildHs100AdmitCardPdf(student, card);
   await AdmitCard.updateOne({ _id: card._id }, { $set: { L1AdmitCardDownloaded: true } });
   const filename = `${student.studentSrn}_${card.examType.toLowerCase()}_l1admitcard.pdf`;
