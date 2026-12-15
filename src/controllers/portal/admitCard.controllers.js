@@ -213,6 +213,15 @@ const performAdmitCardGeneration = async (req, res) => {
   const studentQuery = { examType, isActive: true };
   if (districtId !== "ALL") studentQuery.districtId = districtId;
   if (blockId !== "ALL") studentQuery.blockDistrictId = blockId;
+  const allocationStatus = req.body.allocationStatus === "NOT_ALLOCATED" ? "NOT_ALLOCATED" : "ALL";
+  // For targeted generation, exclude students who already have an admit-card
+  // record for this exam type and examination level at the database query stage.
+  // This avoids loading/reprocessing already allocated students.
+  if (allocationStatus === "NOT_ALLOCATED") {
+    const alreadyAllocatedStudentIds = await AdmitCard.find({ examType, examinationLevel })
+      .distinct("studentId");
+    studentQuery._id = { $nin: alreadyAllocatedStudentIds };
+  }
   const students = await Student.find(studentQuery)
     .select("_id name studentSrn districtId blockDistrictId schoolDistrictId schoolNameManual examType")
     .sort({ districtId: 1, blockDistrictId: 1, name: 1, studentSrn: 1 }).collation({ locale: "en", strength: 2 }).lean();
@@ -279,6 +288,21 @@ const performAdmitCardGeneration = async (req, res) => {
   }
 
   const rollNumberByStudent = new Map();
+  // When generating only unallocated students, append their sequence after the
+  // highest existing roll-number sequence at each assigned center. This keeps
+  // existing roll numbers stable and prevents collisions.
+  const existingSequenceByCenter = new Map();
+  if (allocationStatus === "NOT_ALLOCATED") {
+    const existingCenterCards = await AdmitCard.find({ examType, examinationLevel })
+      .select("L1ExaminationCenter l1RollNumber").lean();
+    for (const card of existingCenterCards) {
+      const centerId = String(card.L1ExaminationCenter || "");
+      const match = String(card.l1RollNumber || "").match(/(\\d{3})$/);
+      if (!centerId || !match) continue;
+      const sequence = Number(match[1]);
+      existingSequenceByCenter.set(centerId, Math.max(existingSequenceByCenter.get(centerId) || 0, sequence));
+    }
+  }
   for (const [centerId, centerStudents] of studentsByCenter) {
     const center = centerById.get(centerId);
     if (!center || center.centerNumberInBlock === null || center.centerNumberInBlock === undefined) {
@@ -298,7 +322,7 @@ const performAdmitCardGeneration = async (req, res) => {
       const block = blockById.get(String(student.blockDistrictId));
       if (!block) continue;
       const code = blockCode(block);
-      const sequence = index + 1;
+      const sequence = (existingSequenceByCenter.get(centerId) || 0) + index + 1;
       if (sequence > 999) throw new ApiError(400, `More than 999 students are assigned to ${center.examinationCenter}. The requested roll-number format supports 001-999.`);
       rollNumberByStudent.set(String(student._id), `27${code}${String(centerNumber).padStart(2, "0")}${String(sequence).padStart(3, "0")}`);
     }
@@ -445,6 +469,46 @@ export const listAdmitCards = asyncHandler(async (req, res) => {
   if (req.query.blockId && mongoose.isValidObjectId(req.query.blockId)) query.L1ExaminationBlock = req.query.blockId;
   const studentMatch = {};
   if (req.query.schoolId && mongoose.isValidObjectId(req.query.schoolId)) studentMatch.schoolDistrictId = new mongoose.Types.ObjectId(req.query.schoolId);
+
+  if (req.query.allocationStatus === "NOT_ALLOCATED") {
+    const examType = req.query.examType;
+    if (!["MB", "HS100"].includes(examType)) {
+      return res.json(new ApiResponse(200, [], "Select an exam type to view students without admit-card allocation"));
+    }
+    const studentQuery = { examType, isActive: true };
+    if (req.query.districtId && mongoose.isValidObjectId(req.query.districtId)) studentQuery.districtId = req.query.districtId;
+    if (req.query.blockId && mongoose.isValidObjectId(req.query.blockId)) studentQuery.blockDistrictId = req.query.blockId;
+    if (studentMatch.schoolDistrictId) studentQuery.schoolDistrictId = studentMatch.schoolDistrictId;
+    const allocatedStudentIds = await AdmitCard.find({ examType, examinationLevel: "L1" }).distinct("studentId");
+    const students = await Student.find({ ...studentQuery, _id: { $nin: allocatedStudentIds } })
+      .select("studentSrn name fatherName examType schoolDistrictId districtId blockDistrictId")
+      .sort({ name: 1, studentSrn: 1 }).collation({ locale: "en", strength: 2 }).limit(5000).lean();
+    const districtIds = [...new Set(students.map(x => String(x.districtId)).filter(Boolean))];
+    const blockIds = [...new Set(students.map(x => String(x.blockDistrictId)).filter(Boolean))];
+    const schoolIds = [...new Set(students.map(x => String(x.schoolDistrictId)).filter(Boolean))];
+    const [districts, blocks, schools] = await Promise.all([
+      District.find({ _id: { $in: districtIds } }).select("districtName").lean(),
+      Block.find({ _id: { $in: blockIds } }).select("blockName").lean(),
+      School.find({ _id: { $in: schoolIds } }).select("schoolName").lean(),
+    ]);
+    const districtMap = new Map(districts.map(x => [String(x._id), x.districtName]));
+    const blockMap = new Map(blocks.map(x => [String(x._id), x.blockName]));
+    const schoolMap = new Map(schools.map(x => [String(x._id), x.schoolName]));
+    const rows = students.map(student => ({
+      _id: `not-allocated-${student._id}`,
+      allocationStatus: "NOT_ALLOCATED",
+      l1RollNumber: "-",
+      examType,
+      studentId: { ...student, schoolName: schoolMap.get(String(student.schoolDistrictId)) || "" },
+      L1ExaminationDistrict: { districtName: districtMap.get(String(student.districtId)) || "-" },
+      L1ExaminationBlock: { blockName: blockMap.get(String(student.blockDistrictId)) || "-" },
+      L1ExaminationCenter: null,
+      L1ExaminationDate: null,
+      L1AdmitCardDownloaded: false,
+    }));
+    return res.json(new ApiResponse(200, rows, "Students without admit-card allocation fetched"));
+  }
+
   let rows = await AdmitCard.find(query)
     .populate({ path: "studentId", select: "studentSrn name fatherName examType schoolDistrictId districtId blockDistrictId dob category aadhar mobile studentImage" })
     .populate("L1ExaminationDistrict", "districtName")
@@ -455,10 +519,9 @@ export const listAdmitCards = asyncHandler(async (req, res) => {
   const schoolIds = [...new Set(rows.map(row => row.studentId?.schoolDistrictId).filter(Boolean).map(String))];
   const schools = await School.find({ _id: { $in: schoolIds } }).select("schoolName").lean();
   const schoolMap = new Map(schools.map(s => [String(s._id), s.schoolName]));
-  rows = rows.map(row => ({ ...row, studentId: row.studentId ? { ...row.studentId, schoolName: schoolMap.get(String(row.studentId.schoolDistrictId)) || "" } : null }));
+  rows = rows.map(row => ({ ...row, allocationStatus: "ALLOCATED", studentId: row.studentId ? { ...row.studentId, schoolName: schoolMap.get(String(row.studentId.schoolDistrictId)) || "" } : null }));
   res.json(new ApiResponse(200, rows, "Admit cards fetched"));
 });
-
 
 // Export only students who already have an admit-card allocation/roll number.
 // The filters intentionally mirror the generated-admit-card listing.
