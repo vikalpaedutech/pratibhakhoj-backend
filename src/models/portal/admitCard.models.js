@@ -11,6 +11,7 @@ const schema = new Schema({
   examType: { type: String, enum: ["MB", "HS100"], required: true, index: true },
   examinationLevel: { type: String, required: true },
   L1AdmitCardDownloaded: { type: Boolean, default: false },
+  admitCardSeen: { type: Boolean, default: false },
 }, { timestamps: true });
 
 schema.index({ studentId: 1, examType: 1, examinationLevel: 1 }, { unique: true });

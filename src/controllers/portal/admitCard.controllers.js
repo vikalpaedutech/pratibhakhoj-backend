@@ -594,6 +594,17 @@ export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
     }, message));
   }
 
+  // Ensure older admit-card records also get an explicit false value on first lookup.
+  // Only mark the card as seen when the student opens the dedicated download page.
+  if (req.body.markSeen === true) {
+    await AdmitCard.updateOne({ _id: card._id }, { $set: { admitCardSeen: true } });
+  } else {
+    await AdmitCard.updateOne(
+      { _id: card._id, admitCardSeen: { $exists: false } },
+      { $set: { admitCardSeen: false } }
+    );
+  }
+
   res.json(new ApiResponse(200, {
     srn: student.studentSrn, name: student.name, fatherName: student.fatherName,
     examType: card.examType, rollNumber: card.l1RollNumber,
