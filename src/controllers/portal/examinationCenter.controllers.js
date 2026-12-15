@@ -106,12 +106,6 @@ export const initiateCenterSequence = asyncHandler(async (req, res) => {
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(center);
   }
-  for (const [blockId, rows] of grouped) {
-    if (rows.length > 10) {
-      throw new ApiError(400, `Block ${rows[0]?.blockName || blockId} has ${rows.length} active ${examType} centers. The requested roll-number format supports a maximum of 10 centers per block (0-9).`);
-    }
-  }
-
   const numbered = [];
   for (const rows of grouped.values()) {
     rows.forEach((center, index) => numbered.push({ _id: center._id, centerNumberInBlock: index }));

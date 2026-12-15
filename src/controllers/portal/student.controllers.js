@@ -2116,18 +2116,19 @@ export const bulkDownloadAcknowledgements = asyncHandler(async (req, res) => {
 });
 
 
-export const bulkDownloadHs100AdmitCards = asyncHandler(async (req, res) => {
+export const bulkDownloadAdmitCards = asyncHandler(async (req, res) => {
   req.setTimeout(0); res.setTimeout(0);
   const ids = Array.isArray(req.body?.studentIds) ? req.body.studentIds.map(String).filter(Boolean) : [];
+  const examType = getExam(req.body?.examType || "HS100").code;
   const allRegistrations = req.body?.allRegistrations === true;
   if (!ids.length) throw new ApiError(400, "Select at least one student");
   if (ids.length > 100) throw new ApiError(400, "You can download a maximum of 100 admit cards at once");
-  if (allRegistrations) await requireAllRegistrationDashboardAccess(req, "HS100");
+  if (allRegistrations) await requireAllRegistrationDashboardAccess(req, examType);
 
   const validIds = ids.filter((id) => mongoose.Types.ObjectId.isValid(id));
   const filter = {
     _id: { $in: validIds },
-    examType: "HS100",
+    examType,
     isActive: true,
     ...(allRegistrations ? {} : { isRegisteredBy: req.user._id }),
   };
@@ -2137,12 +2138,14 @@ export const bulkDownloadHs100AdmitCards = asyncHandler(async (req, res) => {
     if (regionFilter.$or) filter.$and = [{ $or: regionFilter.$or }];
   }
 
+  const examName = examType === "MB" ? "Mission Buniyaad" : "Haryana Super 100";
+  const filePrefix = examType.toLowerCase();
   const students = await Student.find(filter)
     .populate("districtId", "districtName")
     .populate("blockDistrictId", "blockName")
     .populate("schoolDistrictId", "schoolName")
     .lean();
-  if (!students.length) throw new ApiError(404, "No selected Haryana Super 100 registrations were found");
+  if (!students.length) throw new ApiError(404, `No selected ${examName} registrations were found`);
   if (students.length !== validIds.length) {
     throw new ApiError(403, "One or more selected registrations are not available under your access");
   }
@@ -2150,7 +2153,7 @@ export const bulkDownloadHs100AdmitCards = asyncHandler(async (req, res) => {
   const studentIds = students.map((student) => student._id);
   const cards = await AdmitCard.find({
     studentId: { $in: studentIds },
-    examType: "HS100",
+    examType,
     examinationLevel: "L1",
   }).populate("L1ExaminationCenter", "examinationCenter examinationCenterCode").lean();
   const cardByStudent = new Map(cards.map((card) => [String(card.studentId), card]));
@@ -2164,16 +2167,19 @@ export const bulkDownloadHs100AdmitCards = asyncHandler(async (req, res) => {
   for (const student of students) {
     const card = cardByStudent.get(String(student._id));
     const pdf = await buildHs100AdmitCardPdf(student, card);
-    files.push({ name: `${student.studentSrn}_hs100_l1admitcard.pdf`, data: pdf });
+    files.push({ name: `${student.studentSrn}_${filePrefix}_l1admitcard.pdf`, data: pdf });
     await AdmitCard.updateOne({ _id: card._id }, { $set: { L1AdmitCardDownloaded: true } });
   }
 
   const zip = createZip(files);
   res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", 'attachment; filename="HS100_L1_Admit_Cards.zip"');
+  res.setHeader("Content-Disposition", `attachment; filename="${examType}_L1_Admit_Cards.zip"`);
   res.setHeader("Content-Length", String(zip.length));
   res.send(zip);
 });
+
+// Backward-compatible export name for existing route imports or integrations.
+export const bulkDownloadHs100AdmitCards = bulkDownloadAdmitCards;
 
 export const generateBulkTemplate = asyncHandler(async (req, res) => {
   await assertBulkExamAllowed(req.user, req.body.examType);

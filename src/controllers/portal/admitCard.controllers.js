@@ -14,6 +14,7 @@ import { Block } from "../../models/portal/block.models.js";
 import { ExaminationCenter } from "../../models/portal/examinationCenter.models.js";
 import { SchoolPreference } from "../../models/portal/schoolPreference.models.js";
 import { BlockSchoolCenterPreference } from "../../models/portal/blockSchoolCenterPreference.models.js";
+import { readExamSettings } from "./examController.controllers.js";
 import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
@@ -265,7 +266,8 @@ const performAdmitCardGeneration = async (req, res) => {
   const blocks = await Block.find({ _id: { $in: blockIds } }).select("_id blockId blockName").lean();
   const blockById = new Map(blocks.map(block => [String(block._id), block]));
 
-  // Roll number format requested: 27 + 3-digit block ID + 1-digit center-in-block + 3-digit student sequence.
+  // Roll number format: 27 + 3-digit block ID + 2-digit center-in-block + 3-digit student sequence.
+  // Center sequence is zero-based and padded to two digits (00, 01, ...).
   // Student sequence restarts at 001 for each center and students are sorted by name.
   const studentsByCenter = new Map();
   for (const student of students) {
@@ -283,7 +285,7 @@ const performAdmitCardGeneration = async (req, res) => {
       throw new ApiError(400, `Center sequence is not initialized for ${center?.examinationCenter || centerId}. Go to Examination Centers and click "Initiate sequence" for ${examType}.`);
     }
     const centerNumber = Number(center.centerNumberInBlock);
-    if (!Number.isInteger(centerNumber) || centerNumber < 0 || centerNumber > 9) {
+    if (!Number.isInteger(centerNumber) || centerNumber < 0 || centerNumber > 99) {
       throw new ApiError(400, `Invalid centerNumberInBlock for ${center.examinationCenter}. Re-initiate center sequence.`);
     }
 
@@ -298,7 +300,7 @@ const performAdmitCardGeneration = async (req, res) => {
       const code = blockCode(block);
       const sequence = index + 1;
       if (sequence > 999) throw new ApiError(400, `More than 999 students are assigned to ${center.examinationCenter}. The requested roll-number format supports 001-999.`);
-      rollNumberByStudent.set(String(student._id), `27${code}${centerNumber}${String(sequence).padStart(3, "0")}`);
+      rollNumberByStudent.set(String(student._id), `27${code}${String(centerNumber).padStart(2, "0")}${String(sequence).padStart(3, "0")}`);
     }
   }
 
@@ -549,51 +551,37 @@ export const exportRegions = asyncHandler(async (_req, res) => {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const findPublicAdmitCard = async (srn) => {
+const findPublicAdmitCard = async (srn, requestedExamType = "HS100") => {
+  const examType = String(requestedExamType || "HS100").toUpperCase();
+  if (!["MB", "HS100"].includes(examType)) throw new ApiError(400, "Please select a valid exam type");
+  const settings = await readExamSettings();
+  if (settings.admitCardControls?.[examType]?.enabled !== true) {
+    throw new ApiError(403, `${examType === "MB" ? "Mission Buniyaad" : "Haryana Super 100"} L1 admit card is not live yet.`);
+  }
   const normalized = String(srn || "").trim();
   if (!/^\d{10}$/.test(normalized)) throw new ApiError(400, "Please enter a valid 10-digit SRN");
-  const matchingStudents = await Student.find({ studentSrn: normalized })
+  const student = await Student.findOne({ studentSrn: normalized, examType })
     .populate("districtId", "districtName districtId")
     .populate("blockDistrictId", "blockName blockId")
     .populate("schoolDistrictId", "schoolName")
     .lean();
-  if (!matchingStudents.length) throw new ApiError(404, "No student registration found for this SRN");
-  // If an SRN exists in more than one exam stream, prefer the live HS100 Class 10
-  // registration; otherwise identify MB/Class 8 and show the coming-soon notice.
-  const student = matchingStudents.find(row => row.examType === "HS100" && Number(row.classOfStudent) === 10)
-    || matchingStudents.find(row => row.examType === "MB" || Number(row.classOfStudent) === 8)
-    || matchingStudents[0];
-
-  // Public admit-card access is currently enabled only for HS100 Class 10.
-  // MB/Class 8 registrations receive a clear availability notice instead.
-  if (student.examType === "MB" || Number(student.classOfStudent) === 8) {
-    return { student, card: null, notLive: true };
+  if (!student) throw new ApiError(404, `No ${examType === "MB" ? "Mission Buniyaad Class 8" : "Haryana Super 100 Class 10"} registration found for this SRN`);
+  const expectedClass = examType === "MB" ? 8 : 10;
+  if (Number(student.classOfStudent) !== expectedClass) {
+    throw new ApiError(404, `No ${examType === "MB" ? "Mission Buniyaad Class 8" : "Haryana Super 100 Class 10"} registration found for this SRN`);
   }
-  if (student.examType !== "HS100" || Number(student.classOfStudent) !== 10) {
-    throw new ApiError(404, "No Haryana Super 100 Class 10 registration found for this SRN");
-  }
-
   const verificationStatus = String(student.verificationStatus || (student.isVerified ? "Verified" : "Pending"));
-  if (verificationStatus !== "Verified") {
-    return { student, card: null, notLive: false, verificationStatus };
-  }
-
-  const card = await AdmitCard.findOne({ studentId: student._id, examType: "HS100", examinationLevel: "L1" })
+  if (verificationStatus !== "Verified") return { student, card: null, notLive: false, verificationStatus, examType };
+  const card = await AdmitCard.findOne({ studentId: student._id, examType, examinationLevel: "L1" })
     .populate("L1ExaminationCenter", "examinationCenter examinationCenterCode blockName")
     .lean();
   if (!card) throw new ApiError(404, "Your L1 admit card has not been generated yet. Please contact your school.");
-  return { student, card, notLive: false, verificationStatus };
+  return { student, card, notLive: false, verificationStatus, examType };
 };
 
 export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.body.srn);
-  if (notLive) {
-    return res.json(new ApiResponse(200, {
-      notLive: true, srn: student.studentSrn, examType: student.examType,
-      classOfStudent: student.classOfStudent,
-      message: "MB admit card will be live soon.",
-    }, "MB admit card will be live soon"));
-  }
+  const examType = String(req.body.examType || "HS100").toUpperCase();
+  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.body.srn, examType);
   if (verificationStatus !== "Verified") {
     const message = verificationStatus === "Rejected"
       ? "Your Form is rejected. You can't download your admit card."
@@ -627,7 +615,9 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
   // labels. That font has no Latin glyphs, which caused the square characters
   // visible in the generated PDF. Use the same Helvetica fonts as the
   // acknowledgement-slip generator for English dynamic content.
-  const templatePath = path.resolve(__dirname, "../../../public/template/hs100admitcardl1.pdf");
+  const examType = String(card.examType || student.examType || "HS100").toUpperCase();
+  const templateFile = examType === "MB" ? "MBadmitcardl1.pdf" : "hs100admitcardl1.pdf";
+  const templatePath = path.resolve(__dirname, "../../../public/template", templateFile);
   const templateBytes = await fs.readFile(templatePath);
   const pdf = await PDFDocument.load(templateBytes);
   pdf.registerFontkit(fontkit);
@@ -635,7 +625,7 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
   const page = pdf.getPages()[0];
-  if (!page) throw new Error("HS100 L1 admit-card template has no pages");
+  if (!page) throw new Error(`${examType} L1 admit-card template has no pages`);
 
   const { width: pageWidth, height: pageHeight } = page.getSize();
   const black = rgb(0.08, 0.08, 0.08);
@@ -685,7 +675,7 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
   // the background so its logos, watermark, instructions, border and stamps
   // are not redrawn or disturbed.
   centerTopText("Directorate of School Education (DSE) Shiksha Sadan, Haryana", 52, 13, bold, green);
-  centerTopText("Haryana Super 100 Level 1 Exam (2027-29)", 78, 14, bold, green);
+  centerTopText(examType === "MB" ? "Mission Buniyaad Level 1 Exam (2027-29)" : "Haryana Super 100 Level 1 Exam (2027-29)", 78, 14, bold, green);
   centerTopText("E – Admit Card", 105, 12.5, bold, black);
   centerTopText(`Examination Date: ${formatOrdinalDate(card.L1ExaminationDate)}`, 124, 10.8, bold, black);
   centerTopText("Reporting Time: 11:00 AM, Exam Time: 12:00 PM to 02:00 PM (2 Hours)", 139, 9.8, bold, black);
@@ -807,35 +797,30 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
 };
 
 export const previewPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.params.srn);
-  if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
-  if (verificationStatus !== "Verified") {
-    throw new ApiError(403, verificationStatus === "Rejected"
-      ? "Your Form is rejected. You can't download your admit card."
-      : "Your Verification is pending.");
-  }
+  const examType = String(req.query.examType || "HS100").toUpperCase();
+  const { student, card, verificationStatus } = await findPublicAdmitCard(req.params.srn, examType);
+  if (verificationStatus !== "Verified") throw new ApiError(403, verificationStatus === "Rejected"
+    ? "Your Form is rejected. You can't download your admit card."
+    : "Your Verification is pending.");
   const buffer = await buildHs100AdmitCardPdf(student, card);
   res.setHeader("Content-Type", "application/pdf");
-  res.setHeader("Content-Disposition", `inline; filename="${student.studentSrn}_HS100_L1AdmitCard.pdf"`);
+  res.setHeader("Content-Disposition", `inline; filename="${student.studentSrn}_${examType}_L1AdmitCard.pdf"`);
   res.send(buffer);
 });
 
 export const downloadPublicHs100AdmitCard = asyncHandler(async (req, res) => {
-  const { student, card, notLive, verificationStatus } = await findPublicAdmitCard(req.params.srn);
-  if (notLive) throw new ApiError(403, "MB admit card will be live soon.");
-  if (verificationStatus !== "Verified") {
-    throw new ApiError(403, verificationStatus === "Rejected"
-      ? "Your Form is rejected. You can't download your admit card."
-      : "Your Verification is pending.");
-  }
+  const examType = String(req.query.examType || "HS100").toUpperCase();
+  const { student, card, verificationStatus } = await findPublicAdmitCard(req.params.srn, examType);
+  if (verificationStatus !== "Verified") throw new ApiError(403, verificationStatus === "Rejected"
+    ? "Your Form is rejected. You can't download your admit card."
+    : "Your Verification is pending.");
   const buffer = await buildHs100AdmitCardPdf(student, card);
   await AdmitCard.updateOne({ _id: card._id }, { $set: { L1AdmitCardDownloaded: true } });
-  const filename = `${student.studentSrn}_${card.examType.toLowerCase()}_l1admitcard.pdf`;
+  const filename = `${student.studentSrn}_${examType.toLowerCase()}_l1admitcard.pdf`;
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
   res.send(buffer);
 });
-
 
 export const getAdmitCardGenerationProgress = asyncHandler(async (req, res) => {
   const job = admitCardGenerationJobs.get(String(req.params.jobId));
