@@ -124,8 +124,8 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
     doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
     doc.moveDown(0.5).fontSize(11).text(`Room Number: ${roomNumber}`, { align: "center" });
     doc.moveDown(0.5);
-    const widths = [28, 76, 112, 112, 75, 145, 58, 115];
-    const headers = ["#", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
+    const widths = [28, 48, 76, 112, 112, 75, 145, 58, 115];
+    const headers = ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
     let x = 24; const y = doc.y; const h = 27;
     headers.forEach((label, i) => {
       doc.rect(x, y, widths[i], h).fillAndStroke("#e8edf5", "#333");
@@ -138,7 +138,7 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
   drawHeader();
   rows.forEach((row, index) => {
     const schoolName = String(row.school?.schoolName || row.student?.schoolNameManual || "-");
-    const schoolColumnIndex = 5;
+    const schoolColumnIndex = 6;
     const schoolTextWidth = doc._attendanceWidths[schoolColumnIndex] - 10;
 
     // Measure the full school name at the existing column width. Only the row height
@@ -158,6 +158,7 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
 
     const values = [
       String(index + 1),
+      row.admitCard?.l1RollNumber || "-",
       row.student?.studentSrn || "-",
       row.student?.name || "-",
       row.student?.fatherName || "-",
@@ -231,8 +232,8 @@ const makeBlankAttendanceTemplate = async ({ center, district, block }) => new P
   doc.moveDown(0.5).fontSize(11).text("Room Number: ____________________", { align: "center" });
   doc.moveDown(0.5);
 
-  const widths = [28, 76, 112, 112, 75, 145, 58, 115];
-  const headers = ["#", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
+  const widths = [28, 48, 76, 112, 112, 75, 145, 58, 115];
+  const headers = ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
   const tableX = 24;
   const headerY = doc.y;
   const headerHeight = 27;
