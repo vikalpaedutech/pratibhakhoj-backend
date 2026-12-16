@@ -13,6 +13,9 @@ const schema = new Schema({
   examType: { type: String, trim: true, default: "" },
   examLevel: { type: String, trim: true, default: "" },
   paperCount: { type: Number, min: 0, default: 0 },
+  // HS100 exam-day attendance count and the name entered by the operator.
+  studentsAppeared: { type: Number, min: 0, default: null },
+  studentsAppearedUpdatedBy: { type: String, trim: true, default: "" },
   // Stable zero-based sequence of this center within its block for roll-number generation.
   centerNumberInBlock: { type: Number, min: 0, max: 99, default: null },
   // User who originally created this examination center.
