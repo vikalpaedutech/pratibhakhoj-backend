@@ -37,6 +37,10 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
     examActive: settings.examActive !== false,
     landingMessage: settings.landingMessage || "Registrations coming soon",
     dashboardAdmitCardControls: Object.fromEntries(["MB_DISTRICT", "MB_BLOCK_SCHOOL", "MB_SCHOOL", "HS100_DISTRICT", "HS100_BLOCK_SCHOOL", "HS100_SCHOOL"].map((key) => [key, { enabled: settings.dashboardAdmitCardControls?.[key]?.enabled === true }])),
+    dashboardVisibility: {
+      MB: { enabled: settings.dashboardVisibility?.MB?.enabled !== false },
+      HS100: { enabled: settings.dashboardVisibility?.HS100?.enabled !== false },
+    },
     admitCardControls: {
       MB: { enabled: settings.admitCardControls?.MB?.enabled === true },
       HS100: { enabled: settings.admitCardControls?.HS100?.enabled === true },
@@ -58,6 +62,15 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
   await readExamSettings();
   const updates = {};
   if (typeof req.body.examActive === "boolean") updates.examActive = req.body.examActive;
+  if (req.body.dashboardVisibility !== undefined) {
+    if (!req.body.dashboardVisibility || typeof req.body.dashboardVisibility !== "object" || Array.isArray(req.body.dashboardVisibility)) throw new ApiError(400, "Dashboard visibility controls must be an object");
+    for (const code of ["MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.dashboardVisibility, code)) continue;
+      const enabled = req.body.dashboardVisibility[code]?.enabled;
+      if (typeof enabled !== "boolean") throw new ApiError(400, `${code} dashboard visibility must be true or false`);
+      updates[`dashboardVisibility.${code}.enabled`] = enabled;
+    }
+  }
   if (req.body.admitCardControls !== undefined) {
     if (!req.body.admitCardControls || typeof req.body.admitCardControls !== "object" || Array.isArray(req.body.admitCardControls)) throw new ApiError(400, "Admit-card controls must be an object");
     for (const code of ["MB", "HS100"]) {

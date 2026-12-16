@@ -24,6 +24,10 @@ const schema = new Schema({
     HS100_BLOCK_SCHOOL: { enabled: { type: Boolean, default: false } },
     HS100_SCHOOL: { enabled: { type: Boolean, default: false } },
   },
+  dashboardVisibility: {
+    MB: { enabled: { type: Boolean, default: true } },
+    HS100: { enabled: { type: Boolean, default: true } },
+  },
   admitCardControls: {
     MB: { enabled: { type: Boolean, default: false } },
     HS100: { enabled: { type: Boolean, default: false } },
