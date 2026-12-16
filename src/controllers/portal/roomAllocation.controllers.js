@@ -124,8 +124,8 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
     doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
     doc.moveDown(0.5).fontSize(11).text(`Room Number: ${roomNumber}`, { align: "center" });
     doc.moveDown(0.5);
-    const widths = [28, 78, 76, 112, 112, 75, 145, 52, 90];
-    const headers = ["#", "Roll Number", "SRN", "Name", "Father", "Block", "School", "Room #", "Signature"];
+    const widths = [28, 76, 112, 112, 75, 145, 58, 115];
+    const headers = ["#", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
     let x = 24; const y = doc.y; const h = 27;
     headers.forEach((label, i) => {
       doc.rect(x, y, widths[i], h).fillAndStroke("#e8edf5", "#333");
@@ -137,15 +137,60 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
   };
   drawHeader();
   rows.forEach((row, index) => {
-    if (doc.y + 25 > doc.page.height - 28) { doc.addPage(); drawHeader(); }
-    const values = [String(index + 1), row.admitCard?.l1RollNumber || "-", row.student?.studentSrn || "-", row.student?.name || "-", row.student?.fatherName || "-", row.block?.blockName || "-", row.school?.schoolName || row.student?.schoolNameManual || "-", String(roomNumber), ""];
-    let x = 24; const y = doc.y; const h = 25;
-    values.forEach((value, i) => {
-      doc.rect(x, y, doc._attendanceWidths[i], h).stroke("#555");
-      doc.font("Helvetica").fontSize(7.5).fillColor("#111").text(String(value), x + 3, y + 8, { width: doc._attendanceWidths[i] - 6, height: 12, ellipsis: true, lineBreak: false });
-      x += doc._attendanceWidths[i];
+    const schoolName = String(row.school?.schoolName || row.student?.schoolNameManual || "-");
+    const schoolColumnIndex = 5;
+    const schoolTextWidth = doc._attendanceWidths[schoolColumnIndex] - 10;
+
+    // Measure the full school name at the existing column width. Only the row height
+    // grows when the name needs additional wrapped lines; column widths stay unchanged.
+    doc.font("Helvetica").fontSize(7.5);
+    const schoolTextHeight = doc.heightOfString(schoolName, {
+      width: schoolTextWidth,
+      lineGap: 1,
+      paragraphGap: 0,
     });
-    doc.y = y + h;
+    const rowHeight = Math.max(25, Math.ceil(schoolTextHeight + 12));
+
+    if (doc.y + rowHeight > doc.page.height - 28) {
+      doc.addPage();
+      drawHeader();
+    }
+
+    const values = [
+      String(index + 1),
+      row.student?.studentSrn || "-",
+      row.student?.name || "-",
+      row.student?.fatherName || "-",
+      row.block?.blockName || "-",
+      schoolName,
+      "",
+      "",
+    ];
+    let x = 24;
+    const y = doc.y;
+    values.forEach((value, i) => {
+      const cellWidth = doc._attendanceWidths[i];
+      doc.rect(x, y, cellWidth, rowHeight).stroke("#555");
+      doc.font("Helvetica").fontSize(7.5).fillColor("#111");
+      if (i === schoolColumnIndex) {
+        doc.text(String(value), x + 5, y + 6, {
+          width: cellWidth - 10,
+          height: rowHeight - 10,
+          lineGap: 1,
+          paragraphGap: 0,
+          ellipsis: false,
+        });
+      } else if (value !== "") {
+        doc.text(String(value), x + 3, y + Math.max(6, (rowHeight - 9) / 2), {
+          width: cellWidth - 6,
+          height: 12,
+          ellipsis: true,
+          lineBreak: false,
+        });
+      }
+      x += cellWidth;
+    });
+    doc.y = y + rowHeight;
   });
   doc.end();
 });
@@ -186,8 +231,8 @@ const makeBlankAttendanceTemplate = async ({ center, district, block }) => new P
   doc.moveDown(0.5).fontSize(11).text("Room Number: ____________________", { align: "center" });
   doc.moveDown(0.5);
 
-  const widths = [28, 78, 76, 112, 112, 75, 145, 52, 90];
-  const headers = ["#", "Roll Number", "SRN", "Name", "Father", "Block", "School", "Room #", "Signature"];
+  const widths = [28, 76, 112, 112, 75, 145, 58, 115];
+  const headers = ["#", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
   const tableX = 24;
   const headerY = doc.y;
   const headerHeight = 27;
