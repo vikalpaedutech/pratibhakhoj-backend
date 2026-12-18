@@ -41,6 +41,10 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
       MB: { enabled: settings.dashboardVisibility?.MB?.enabled !== false },
       HS100: { enabled: settings.dashboardVisibility?.HS100?.enabled !== false },
     },
+    registrationCardVisibility: {
+      MB: { enabled: settings.registrationCardVisibility?.MB?.enabled !== false },
+      HS100: { enabled: settings.registrationCardVisibility?.HS100?.enabled !== false },
+    },
     admitCardControls: {
       MB: { enabled: settings.admitCardControls?.MB?.enabled === true },
       HS100: { enabled: settings.admitCardControls?.HS100?.enabled === true },
@@ -69,6 +73,17 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
       const enabled = req.body.dashboardVisibility[code]?.enabled;
       if (typeof enabled !== "boolean") throw new ApiError(400, `${code} dashboard visibility must be true or false`);
       updates[`dashboardVisibility.${code}.enabled`] = enabled;
+    }
+  }
+  if (req.body.registrationCardVisibility !== undefined) {
+    if (!req.body.registrationCardVisibility || typeof req.body.registrationCardVisibility !== "object" || Array.isArray(req.body.registrationCardVisibility)) {
+      throw new ApiError(400, "Registration card visibility controls must be an object");
+    }
+    for (const code of ["MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.registrationCardVisibility, code)) continue;
+      const enabled = req.body.registrationCardVisibility[code]?.enabled;
+      if (typeof enabled !== "boolean") throw new ApiError(400, `${code} registration card visibility must be true or false`);
+      updates[`registrationCardVisibility.${code}.enabled`] = enabled;
     }
   }
   if (req.body.admitCardControls !== undefined) {

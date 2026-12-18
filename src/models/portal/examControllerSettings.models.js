@@ -32,6 +32,10 @@ const schema = new Schema({
     MB: { enabled: { type: Boolean, default: false } },
     HS100: { enabled: { type: Boolean, default: false } },
   },
+  registrationCardVisibility: {
+    MB: { enabled: { type: Boolean, default: true } },
+    HS100: { enabled: { type: Boolean, default: true } },
+  },
   registrationControls: {
     MB: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
     HS100: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
