@@ -56,3 +56,19 @@ export const getSignedUrlForSpacesKey = async (key, expiresIn = 3600) => {
     { expiresIn }
   );
 };
+
+
+// Read a private Spaces object on the server so it can be embedded into generated PDFs.
+// The returned Buffer is never exposed to the public API.
+export const getObjectBufferForSpacesKey = async (key) => {
+  if (!key) throw new Error("Spaces object key is required");
+  const response = await spacesClient.send(
+    new GetObjectCommand({
+      Bucket: process.env.SPACES_BUCKET,
+      Key: key,
+    })
+  );
+  if (!response.Body) throw new Error(`Spaces object has no body: ${key}`);
+  const bytes = await response.Body.transformToByteArray();
+  return Buffer.from(bytes);
+};

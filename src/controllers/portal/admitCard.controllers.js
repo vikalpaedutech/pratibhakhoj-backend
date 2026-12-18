@@ -18,6 +18,7 @@ import { readExamSettings } from "./examController.controllers.js";
 import { ApiError } from "../../utils/api-error.js";
 import { ApiResponse } from "../../utils/api-response.js";
 import { asyncHandler } from "../../utils/async-handler.js";
+import { getObjectBufferForSpacesKey } from "../../utils/space.utils.js";
 
 // In-memory generation progress and failure reports for the active application process.
 const admitCardGenerationJobs = new Map();
@@ -680,6 +681,53 @@ export const lookupPublicHs100AdmitCard = asyncHandler(async (req, res) => {
   }, "Admit card found"));
 });
 
+
+const getStudentPhotoObjectKey = (photo = {}) => {
+  if (photo.key) return String(photo.key).replace(/^\/+/, "");
+
+  // Older uploads may have only the canonical Spaces URL saved.
+  const url = String(photo.url || "");
+  const endpoint = String(process.env.SPACES_ENDPOINT || "").replace(/\/+$/, "");
+  const bucket = String(process.env.SPACES_BUCKET || "").replace(/^\/+|\/+$/g, "");
+  if (endpoint && bucket) {
+    const prefix = `${endpoint}/${bucket}/`;
+    if (url.startsWith(prefix)) {
+      try { return decodeURIComponent(url.slice(prefix.length)); }
+      catch { return url.slice(prefix.length); }
+    }
+  }
+  return "";
+};
+
+const embedStudentPhoto = async (pdf, student) => {
+  const photo = student?.studentImage;
+  if (!photo || (!photo.key && !photo.url)) return null;
+
+  const key = getStudentPhotoObjectKey(photo);
+  if (!key) {
+    console.warn(`Student photo URL is not a recognized Spaces object for SRN ${student.studentSrn || "unknown"}`);
+    return null;
+  }
+
+  try {
+    const bytes = await getObjectBufferForSpacesKey(key);
+    const mime = String(photo.mimeType || "").toLowerCase();
+    const isPng = mime.includes("png") || (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47);
+    const isJpeg = mime.includes("jpeg") || mime.includes("jpg") || (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff);
+
+    if (isPng) return await pdf.embedPng(bytes);
+    if (isJpeg) return await pdf.embedJpg(bytes);
+
+    // pdf-lib supports JPEG and PNG natively. Avoid failing the entire admit card
+    // when a legacy WEBP/unsupported image exists; keep the photo frame placeholder.
+    console.warn(`Unsupported student photo format (${mime || "unknown"}) for SRN ${student.studentSrn || "unknown"}; expected JPG or PNG.`);
+    return null;
+  } catch (error) {
+    console.error(`Unable to load student photo for SRN ${student.studentSrn || "unknown"}:`, error?.message || error);
+    return null;
+  }
+};
+
 export const buildHs100AdmitCardPdf = async (student, card) => {
   // Match the acknowledgement-slip PDF-lib workflow: load the original static
   // PDF and draw only dynamic fields over it. Logos, watermark, instructions,
@@ -860,12 +908,37 @@ export const buildHs100AdmitCardPdf = async (student, card) => {
   // Passport photograph placeholder: 35 mm x 45 mm, vertically centred beside
   // the student table, matching the acknowledgement-slip proportions.
   const photoTop = tableTop;
+  const photoY = pageHeight - photoTop - photoH;
   page.drawRectangle({
-    x: photoX, y: pageHeight - photoTop - photoH,
+    x: photoX, y: photoY,
     width: photoW, height: photoH, borderColor: black, borderWidth: 1,
   });
-  drawTopText("Attest the passport-", photoX + photoW / 2, photoTop + photoH / 2 - 5, 7.5, regular, black, "center");
-  drawTopText("size photograph", photoX + photoW / 2, photoTop + photoH / 2 + 7, 7.5, regular, black, "center");
+
+  const studentPhoto = await embedStudentPhoto(pdf, student);
+  if (studentPhoto) {
+    // Fit the complete uploaded photograph inside the fixed 35 x 45 mm
+    // frame without stretching or allowing it to overlap the student table.
+    const sourceWidth = studentPhoto.width;
+    const sourceHeight = studentPhoto.height;
+    const scale = Math.min(photoW / sourceWidth, photoH / sourceHeight);
+    const width = sourceWidth * scale;
+    const height = sourceHeight * scale;
+    page.drawImage(studentPhoto, {
+      x: photoX + (photoW - width) / 2,
+      y: photoY + (photoH - height) / 2,
+      width,
+      height,
+      opacity: 1,
+    });
+    // Draw the frame on top so its border remains crisp.
+    page.drawRectangle({
+      x: photoX, y: photoY,
+      width: photoW, height: photoH, borderColor: black, borderWidth: 1,
+    });
+  } else {
+    drawTopText("Attest the passport-", photoX + photoW / 2, photoTop + photoH / 2 - 5, 7.5, regular, black, "center");
+    drawTopText("size photograph", photoX + photoW / 2, photoTop + photoH / 2 + 7, 7.5, regular, black, "center");
+  }
 
   return Buffer.from(await pdf.save());
 };
