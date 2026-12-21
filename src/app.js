@@ -26,6 +26,7 @@ import attendanceSheetRouter from "./routes/portal/attendanceSheet.routes.js";
 import admitCardRouter from "./routes/portal/admitCard.routes.js";
 import publicAdmitCardRouter from "./routes/portal/publicAdmitCard.routes.js";
 import hs100ExamCenterPresentRouter from "./routes/portal/hs100ExamCenterPresent.routes.js";
+import authorityLetterRouter from "./routes/portal/authorityLetter.routes.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,6 +69,7 @@ app.use("/api/v1/attendance-sheet-dlc", attendanceSheetRouter);
 app.use("/api/v1/admin/admit-cards", admitCardRouter);
 app.use("/api/v1/public/admit-cards", publicAdmitCardRouter);
 app.use("/api/v1/public/hs100-examcenter-present", hs100ExamCenterPresentRouter);
+app.use("/api/v1/public/authority-letters", authorityLetterRouter);
 
 // When the exam is inactive, keep authentication and the admin controller available
 // so an administrator can turn registrations back on. All operational APIs are paused.

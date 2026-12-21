@@ -12,6 +12,7 @@ import { School } from "../../models/portal/school.models.js";
 import { ApiError } from "../../utils/api-error.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 import { createZip } from "../../utils/zip.utils.js";
+import { getObjectBufferForSpacesKey } from "../../utils/space.utils.js";
 
 const EXAM_TYPES = ["HS100", "MB"];
 const EXAM_LEVEL = "L1";
@@ -104,8 +105,35 @@ export const initiateRoomNumberAllocation = asyncHandler(async (req, res) => {
   res.json({ success: true, message: `Room allocation completed. ${totalAssigned} new student(s) assigned; existing assignments were retained.`, data: { totalEligible, totalAssigned, totalAlreadyAssigned, roomCapacity: ROOM_CAPACITY, centers: centerResults } });
 });
 
+const getStudentPhotoBuffer = async (student) => {
+  const photo = student?.studentImage;
+  if (!photo || (!photo.key && !photo.url)) return null;
+  let key = String(photo.key || "").replace(/^\/+/, "");
+  if (!key && photo.url) {
+    const endpoint = String(process.env.SPACES_ENDPOINT || "").replace(/\/+$/, "");
+    const bucket = String(process.env.SPACES_BUCKET || "").replace(/^\/+|\/+$/g, "");
+    const prefix = endpoint && bucket ? `${endpoint}/${bucket}/` : "";
+    if (prefix && String(photo.url).startsWith(prefix)) {
+      try { key = decodeURIComponent(String(photo.url).slice(prefix.length)); }
+      catch { key = String(photo.url).slice(prefix.length); }
+    }
+  }
+  if (!key) return null;
+  try {
+    const bytes = await getObjectBufferForSpacesKey(key);
+    const mime = String(photo.mimeType || "").toLowerCase();
+    const isPng = mime.includes("png") || (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47);
+    const isJpeg = mime.includes("jpeg") || mime.includes("jpg") || (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff);
+    return isPng || isJpeg ? bytes : null;
+  } catch (error) {
+    console.warn(`Unable to load attendance-sheet photo for SRN ${student.studentSrn || "unknown"}:`, error?.message || error);
+    return null;
+  }
+};
+
 const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new Promise((resolve, reject) => {
-  const doc = new PDFDocument({ size: "A4", layout: "landscape", margins: { top: 28, bottom: 28, left: 24, right: 24 } });
+  const isMb = center.examType === "MB";
+  const doc = new PDFDocument({ size: "A4", layout: isMb ? "portrait" : "landscape", margins: { top: 24, bottom: 24, left: 24, right: 24 } });
   const chunks = [];
   doc.on("data", (chunk) => chunks.push(chunk));
   doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -114,105 +142,135 @@ const makeRoomPdf = async ({ center, district, block, roomNumber, rows }) => new
   const drawHeader = () => {
     const brandingDir = path.resolve(__dirname, "../../../public/branding");
     const vikalpaLogo = path.join(brandingDir, "vikalpalogo.png");
+    const buniyaadLogo = path.join(brandingDir, "Buniyaad.png");
     const haryanaLogo = path.join(brandingDir, "haryana.png");
-    // Place the requested branding marks at the top-left and top-right of every PDF page.
     try { doc.image(haryanaLogo, 26, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
-    try { doc.image(vikalpaLogo, doc.page.width - 84, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
-    doc.font("Helvetica-Bold").fontSize(16)
-      .text("Haryana Super 100 Attendance Sheet", 94, 25, { width: doc.page.width - 188, align: "center", lineBreak: false });
-    doc.moveDown(0.35).fontSize(10).text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, { align: "center" });
-    doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
-    doc.moveDown(0.5).fontSize(11).text(`Room Number: ${roomNumber}`, { align: "center" });
-    doc.moveDown(0.5);
-    const widths = [28, 48, 76, 112, 112, 75, 145, 58, 115];
-    const headers = ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
+    // Mission Buniyaad uses its own brand mark at the top-right; HS100 remains unchanged.
+    try { doc.image(isMb ? buniyaadLogo : vikalpaLogo, doc.page.width - 84, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
+    const examTitle = isMb ? "Mission Buniyaad Entrance Exam" : "Haryana Super 100 Attendance Sheet";
+    if (isMb) {
+      // MB uses a compact portrait header with room for passport-size photo cells.
+      doc.font("Helvetica-Bold").fillColor("#111").fontSize(18)
+        .text(examTitle, 88, 16, { width: doc.page.width - 176, align: "center", lineBreak: false })
+        .fontSize(16)
+        .text("Attendance Sheet", 88, 38, { width: doc.page.width - 176, align: "center", lineBreak: false })
+        .fontSize(14)
+        .text("Level 1", 88, 58, { width: doc.page.width - 176, align: "center", lineBreak: false });
+      doc.font("Helvetica-Bold").fontSize(8.2).fillColor("#111")
+        .text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, 24, 88, { width: 360, align: "left", lineBreak: false, ellipsis: true })
+        .text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, 24, 103, { width: 360, align: "left", lineBreak: false, ellipsis: true })
+        .fontSize(10)
+        .text(`Room Number: ${roomNumber}`, doc.page.width - 184, 103, { width: 160, align: "right", lineBreak: false });
+      doc.y = 123;
+    } else {
+      doc.font("Helvetica-Bold").fontSize(16)
+        .text(examTitle, 94, 25, { width: doc.page.width - 188, align: "center", lineBreak: false });
+      doc.moveDown(0.35).fontSize(10).text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, { align: "center" });
+      doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
+      doc.moveDown(0.5).fontSize(11).text(`Room Number: ${roomNumber}`, { align: "center" });
+      doc.moveDown(0.5);
+    }
+    const widths = isMb
+      ? [30, 55, 55, 58, 58, 85, 105, 34, 67]
+      : [28, 48, 76, 112, 112, 75, 145, 58, 115];
+    const headers = isMb
+      ? ["S.No", "Roll\nNumber", "SRN", "Name", "Father", "School", "Photo", "Paper Code", "Signature"]
+      : ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
     let x = 24; const y = doc.y; const h = 27;
     headers.forEach((label, i) => {
       doc.rect(x, y, widths[i], h).fillAndStroke("#e8edf5", "#333");
-      doc.fillColor("#111").font("Helvetica-Bold").fontSize(8).text(label, x + 3, y + 9, { width: widths[i] - 6, align: "center", lineBreak: false });
+      doc.fillColor("#111").font("Helvetica-Bold").fontSize(isMb && label === "Paper Code" ? 7 : 8)
+        .text(label, x + 3, y + (isMb && label.startsWith("Roll") ? 4 : 9), {
+          width: widths[i] - 6, height: h - 6, align: "center",
+          lineBreak: isMb && label.startsWith("Roll"), ellipsis: false,
+        });
       x += widths[i];
     });
     doc.y = y + h;
     doc._attendanceWidths = widths;
   };
   drawHeader();
-  rows.forEach((row, index) => {
-    const schoolName = String(row.school?.schoolName || row.student?.schoolNameManual || "-");
-    const schoolColumnIndex = 6;
-    const schoolTextWidth = doc._attendanceWidths[schoolColumnIndex] - 10;
 
-    // Measure the full school name at the existing column width. Only the row height
-    // grows when the name needs additional wrapped lines; column widths stay unchanged.
-    doc.font("Helvetica").fontSize(7.5);
-    const schoolTextHeight = doc.heightOfString(schoolName, {
-      width: schoolTextWidth,
-      lineGap: 1,
-      paragraphGap: 0,
-    });
-    const rowHeight = Math.max(25, Math.ceil(schoolTextHeight + 12));
-
-    if (doc.y + rowHeight > doc.page.height - 28) {
-      doc.addPage();
-      drawHeader();
-    }
-
-    const values = [
-      String(index + 1),
-      row.admitCard?.l1RollNumber || "-",
-      row.student?.studentSrn || "-",
-      row.student?.name || "-",
-      row.student?.fatherName || "-",
-      row.block?.blockName || "-",
-      schoolName,
-      "",
-      "",
-    ];
-    let x = 24;
-    const y = doc.y;
-    values.forEach((value, i) => {
-      const cellWidth = doc._attendanceWidths[i];
-      doc.rect(x, y, cellWidth, rowHeight).stroke("#555");
-      doc.font("Helvetica").fontSize(7.5).fillColor("#111");
-      if (i === schoolColumnIndex) {
-        doc.text(String(value), x + 5, y + 6, {
-          width: cellWidth - 10,
-          height: rowHeight - 10,
-          lineGap: 1,
-          paragraphGap: 0,
-          ellipsis: false,
-        });
-      } else if (value !== "") {
-        doc.text(String(value), x + 3, y + Math.max(6, (rowHeight - 9) / 2), {
-          width: cellWidth - 6,
-          height: 12,
-          ellipsis: true,
-          lineBreak: false,
-        });
+  (async () => {
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      const schoolName = String(row.school?.schoolName || row.student?.schoolNameManual || "-");
+      const schoolColumnIndex = isMb ? 5 : 6;
+      const nameColumnIndex = 3;
+      const schoolTextWidth = doc._attendanceWidths[schoolColumnIndex] - 10;
+      doc.font("Helvetica").fontSize(7.5);
+      const schoolTextHeight = doc.heightOfString(schoolName, { width: schoolTextWidth, lineGap: 1, paragraphGap: 0 });
+      const rowHeight = isMb ? 132 : Math.max(25, Math.ceil(schoolTextHeight + 12));
+      if (doc.y + rowHeight > doc.page.height - 28) {
+        doc.addPage();
+        drawHeader();
       }
-      x += cellWidth;
-    });
-    doc.y = y + rowHeight;
-  });
-  doc.end();
+
+      const values = isMb
+        ? [String(index + 1), row.admitCard?.l1RollNumber || "-", row.student?.studentSrn || "-", row.student?.name || "-", row.student?.fatherName || "-", schoolName, "", "", ""]
+        : [String(index + 1), row.admitCard?.l1RollNumber || "-", row.student?.studentSrn || "-", row.student?.name || "-", row.student?.fatherName || "-", row.block?.blockName || "-", schoolName, "", ""];
+      let x = 24;
+      const y = doc.y;
+      for (let i = 0; i < values.length; i += 1) {
+        const cellWidth = doc._attendanceWidths[i];
+        doc.rect(x, y, cellWidth, rowHeight).stroke("#555");
+        doc.font("Helvetica").fontSize(7.5).fillColor("#111");
+        if (i === schoolColumnIndex) {
+          doc.text(String(values[i]), x + 5, y + 6, { width: cellWidth - 10, height: rowHeight - 10, lineGap: 1, paragraphGap: 0, ellipsis: false });
+        } else if (isMb && (i === 3 || i === 4)) {
+          // MB student and father names wrap within their narrower cells.
+          const wrappedText = String(values[i]);
+          const wrappedHeight = doc.heightOfString(wrappedText, { width: cellWidth - 8, lineGap: 1 });
+          const wrappedY = y + Math.max(5, (rowHeight - wrappedHeight) / 2);
+          doc.text(wrappedText, x + 4, wrappedY, { width: cellWidth - 8, height: rowHeight - 8, lineGap: 1, paragraphGap: 0, ellipsis: false });
+        } else if (isMb && i === 6) {
+          // Keep a bordered empty photo box when no supported student image is available.
+          const photoBuffer = await getStudentPhotoBuffer(row.student);
+          const pad = 3;
+          if (photoBuffer) {
+            // 35 x 45 mm passport-photo proportion, with a small printable inset.
+            try { doc.image(photoBuffer, x + pad, y + pad, { fit: [cellWidth - pad * 2, rowHeight - pad * 2], align: "center", valign: "center" }); } catch {}
+          } else {
+            doc.font("Helvetica-Bold").fontSize(7).fillColor("#555")
+              .text("Attest Passport Size Photo", x + 4, y + (rowHeight / 2) - 12, {
+                width: cellWidth - 8, height: 26, align: "center", valign: "center",
+                lineGap: 1, lineBreak: true,
+              });
+          }
+        } else if (values[i] !== "") {
+          doc.text(String(values[i]), x + 3, y + Math.max(6, (rowHeight - 9) / 2), {
+            width: cellWidth - 6, height: 12, ellipsis: true, lineBreak: false,
+          });
+        }
+        x += cellWidth;
+      }
+      doc.y = y + rowHeight;
+    }
+    doc.end();
+  })().catch(reject);
 });
 
-export const listHs100AttendanceDistricts = asyncHandler(async (_req, res) => {
+const listAttendanceDistrictsForExam = async (_req, res) => {
   const districts = await District.find({ isActive: true }).select("_id districtName districtId").sort({ districtName: 1 }).lean();
   res.json({ success: true, data: districts });
-});
-
-export const listHs100AttendanceCenters = asyncHandler(async (req, res) => {
+};
+const listAttendanceCentersForExam = async (req, res, examType) => {
   const { districtId } = req.query;
   if (!districtId) throw new ApiError(400, "District is required.");
-  const centers = await ExaminationCenter.find({ isActive: true, districtId, examType: "HS100" })
+  const centers = await ExaminationCenter.find({ isActive: true, districtId, examType })
     .select("_id examinationCenter examinationCenterCode districtName blockName")
     .sort({ examinationCenter: 1 }).lean();
   res.json({ success: true, data: centers });
-});
+};
+export const listHs100AttendanceDistricts = asyncHandler(listAttendanceDistrictsForExam);
+export const listMbAttendanceDistricts = asyncHandler(listAttendanceDistrictsForExam);
+export const listHs100AttendanceCenters = asyncHandler((req, res) => listAttendanceCentersForExam(req, res, "HS100"));
+export const listMbAttendanceCenters = asyncHandler((req, res) => listAttendanceCentersForExam(req, res, "MB"));
 
 
 const makeBlankAttendanceTemplate = async ({ center, district, block }) => new Promise((resolve, reject) => {
-  const doc = new PDFDocument({ size: "A4", layout: "landscape", margins: { top: 28, bottom: 24, left: 24, right: 24 } });
+  const isMb = center.examType === "MB";
+  const doc = new PDFDocument({ size: "A4", layout: isMb ? "portrait" : "landscape", margins: { top: 24, bottom: 24, left: 24, right: 24 } });
   const chunks = [];
   doc.on("data", (chunk) => chunks.push(chunk));
   doc.on("end", () => resolve(Buffer.concat(chunks)));
@@ -220,32 +278,53 @@ const makeBlankAttendanceTemplate = async ({ center, district, block }) => new P
 
   const brandingDir = path.resolve(__dirname, "../../../public/branding");
   const vikalpaLogo = path.join(brandingDir, "vikalpalogo.png");
+  const buniyaadLogo = path.join(brandingDir, "Buniyaad.png");
   const haryanaLogo = path.join(brandingDir, "haryana.png");
   try { doc.image(haryanaLogo, 26, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
-  try { doc.image(vikalpaLogo, doc.page.width - 84, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
+  try { doc.image(center.examType === "MB" ? buniyaadLogo : vikalpaLogo, doc.page.width - 84, 18, { fit: [58, 52], align: "center", valign: "center" }); } catch {}
 
-  doc.font("Helvetica-Bold").fontSize(16)
-    .text("Haryana Super 100 Attendance Sheet", 94, 25, { width: doc.page.width - 188, align: "center", lineBreak: false });
-  doc.fontSize(10)
-    .text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, { align: "center" });
-  doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
-  doc.moveDown(0.5).fontSize(11).text("Room Number: ____________________", { align: "center" });
-  doc.moveDown(0.5);
+  const examTitle = isMb ? "Mission Buniyaad Entrance Exam" : "Haryana Super 100 Attendance Sheet";
+  if (isMb) {
+    doc.font("Helvetica-Bold").fillColor("#111").fontSize(18)
+      .text(examTitle, 88, 16, { width: doc.page.width - 176, align: "center", lineBreak: false })
+      .fontSize(16).text("Attendance Sheet", 88, 38, { width: doc.page.width - 176, align: "center", lineBreak: false })
+      .fontSize(14).text("Level 1", 88, 58, { width: doc.page.width - 176, align: "center", lineBreak: false });
+    doc.font("Helvetica-Bold").fontSize(8.2).fillColor("#111")
+      .text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, 24, 88, { width: 360, align: "left", lineBreak: false, ellipsis: true })
+      .text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, 24, 103, { width: 360, align: "left", lineBreak: false, ellipsis: true })
+      .fontSize(10).text("Room Number: ____________________", doc.page.width - 184, 103, { width: 160, align: "right", lineBreak: false });
+    doc.y = 123;
+  } else {
+    doc.font("Helvetica-Bold").fontSize(16)
+      .text(examTitle, 94, 25, { width: doc.page.width - 188, align: "center", lineBreak: false });
+    doc.fontSize(10)
+      .text(`Examination Center: ${center.examinationCenter || "-"}    Center Code: ${center.examinationCenterCode || "-"}`, { align: "center" });
+    doc.text(`District: ${district?.districtName || center.districtName || "-"} (${district?.districtId || "-"})    Block: ${block?.blockName || center.blockName || "-"} (${block?.blockId || "-"})`, { align: "center" });
+    doc.moveDown(0.5).fontSize(11).text("Room Number: ____________________", { align: "center" });
+    doc.moveDown(0.5);
+  }
 
-  const widths = [28, 48, 76, 112, 112, 75, 145, 58, 115];
-  const headers = ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
+  const widths = isMb
+    ? [30, 55, 55, 58, 58, 85, 105, 34, 67]
+    : [28, 48, 76, 112, 112, 75, 145, 58, 115];
+  const headers = isMb
+    ? ["S.No", "Roll\nNumber", "SRN", "Name", "Father", "School", "Photo", "Paper Code", "Signature"]
+    : ["#", "Roll #", "SRN", "Name", "Father", "Block", "School", "Paper Code", "Signature"];
   const tableX = 24;
   const headerY = doc.y;
   const headerHeight = 27;
   let x = tableX;
   headers.forEach((label, i) => {
     doc.rect(x, headerY, widths[i], headerHeight).fillAndStroke("#e8edf5", "#333");
-    doc.fillColor("#111").font("Helvetica-Bold").fontSize(8)
-      .text(label, x + 3, headerY + 9, { width: widths[i] - 6, align: "center", lineBreak: false });
+    doc.fillColor("#111").font("Helvetica-Bold").fontSize(isMb && label === "Paper Code" ? 7 : 8)
+      .text(label, x + 3, headerY + (isMb && label.startsWith("Roll") ? 4 : 9), {
+        width: widths[i] - 6, height: headerHeight - 6, align: "center",
+        lineBreak: isMb && label.startsWith("Roll"), ellipsis: false,
+      });
     x += widths[i];
   });
 
-  const rowHeight = 25;
+  const rowHeight = isMb ? 132 : 25;
   const bottom = doc.page.height - 24;
   const available = Math.max(0, Math.floor((bottom - (headerY + headerHeight)) / rowHeight));
   doc.y = headerY + headerHeight;
@@ -254,6 +333,12 @@ const makeBlankAttendanceTemplate = async ({ center, district, block }) => new P
     const y = doc.y;
     widths.forEach((width, index) => {
       doc.rect(x, y, width, rowHeight).stroke("#555");
+      if (isMb && index === 6) {
+        doc.font("Helvetica-Bold").fontSize(7).fillColor("#555")
+          .text("Attest Passport Size Photo", x + 4, y + (rowHeight / 2) - 12, {
+            width: width - 8, height: 26, align: "center", valign: "center", lineGap: 1,
+          });
+      }
       x += width;
     });
     doc.y = y + rowHeight;
@@ -261,11 +346,11 @@ const makeBlankAttendanceTemplate = async ({ center, district, block }) => new P
   doc.end();
 });
 
-export const downloadHs100AttendanceTemplate = asyncHandler(async (req, res) => {
+const downloadAttendanceTemplateForExam = async (req, res, examType) => {
   const { districtId, centerId } = req.query;
   if (!districtId || !centerId) throw new ApiError(400, "District and examination center are required.");
-  const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true, examType: "HS100" }).lean();
-  if (!center) throw new ApiError(404, "HS100 examination center not found.");
+  const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true, examType }).lean();
+  if (!center) throw new ApiError(404, `${examType} examination center not found.`);
   const [district, block] = await Promise.all([
     District.findById(center.districtId).select("districtName districtId").lean(),
     Block.findById(center.blockId).select("blockName blockId").lean(),
@@ -276,19 +361,21 @@ export const downloadHs100AttendanceTemplate = asyncHandler(async (req, res) => 
   res.setHeader("Content-Disposition", `attachment; filename="${safeName}-Attendance-Sheet-Template.pdf"`);
   res.setHeader("Content-Length", pdf.length);
   res.send(pdf);
-});
+};
+export const downloadHs100AttendanceTemplate = asyncHandler((req, res) => downloadAttendanceTemplateForExam(req, res, "HS100"));
+export const downloadMbAttendanceTemplate = asyncHandler((req, res) => downloadAttendanceTemplateForExam(req, res, "MB"));
 
-export const downloadHs100AttendanceSheets = asyncHandler(async (req, res) => {
+const downloadAttendanceSheetsForExam = async (req, res, examType) => {
   const { districtId, centerId } = req.query;
   if (!districtId || !centerId) throw new ApiError(400, "District and examination center are required.");
-  const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true }).lean();
+  const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true, examType }).lean();
   if (!center) throw new ApiError(404, "Examination center not found.");
   const district = await District.findById(center.districtId).select("districtName districtId").lean();
   const [block, assignments] = await Promise.all([
     Block.findById(center.blockId).select("blockName blockId").lean(),
-    RoomNumber.find({ examinationCenterId: center._id, examType: "HS100", examinationLevel: EXAM_LEVEL })
+    RoomNumber.find({ examinationCenterId: center._id, examType, examinationLevel: EXAM_LEVEL })
       .populate({ path: "admitCardId", select: "l1RollNumber" })
-      .populate({ path: "studentId", select: "studentSrn name fatherName schoolDistrictId schoolNameManual blockDistrictId" })
+      .populate({ path: "studentId", select: "studentSrn name fatherName schoolDistrictId schoolNameManual blockDistrictId studentImage" })
       .sort({ roomNumber: 1, createdAt: 1 }).lean(),
   ]);
   if (!assignments.length) throw new ApiError(404, "No room allocation found for this examination center.");
@@ -329,7 +416,9 @@ export const downloadHs100AttendanceSheets = asyncHandler(async (req, res) => {
     .trim()
     .replace(/[^a-z0-9]+/gi, "-")
     .replace(/^-|-$/g, "") || "center";
-  res.setHeader("Content-Disposition", `attachment; filename="HS100-Att.Sheets-${safeCenterName}.zip"`);
+  res.setHeader("Content-Disposition", `attachment; filename="${examType}-Att.Sheets-${safeCenterName}.zip"`);
   res.setHeader("Content-Length", zip.length);
   res.send(zip);
-});
+};
+export const downloadHs100AttendanceSheets = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "HS100"));
+export const downloadMbAttendanceSheets = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "MB"));
