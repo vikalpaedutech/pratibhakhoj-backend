@@ -27,7 +27,6 @@ import admitCardRouter from "./routes/portal/admitCard.routes.js";
 import publicAdmitCardRouter from "./routes/portal/publicAdmitCard.routes.js";
 import hs100ExamCenterPresentRouter from "./routes/portal/hs100ExamCenterPresent.routes.js";
 import authorityLetterRouter from "./routes/portal/authorityLetter.routes.js";
-import digitalAttendanceRouter from "./routes/portal/digitalAttendance.routes.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -99,7 +98,6 @@ app.use("/api/v1/dashboard-access", dashboardAccessRouter);
 app.use("/api/v1/admin/permissions", permissionRouter);
 app.use("/api/v1/school-visits", schoolVisitRouter);
 app.use("/api/v1/report-dashboards", reportDashboardRouter);
-app.use("/api/v1/digital-attendance", digitalAttendanceRouter);
 
 app.use((_req, res) => {
   res.status(404).json({

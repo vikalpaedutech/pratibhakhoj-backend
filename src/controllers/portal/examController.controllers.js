@@ -49,9 +49,6 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
       MB: { enabled: settings.admitCardControls?.MB?.enabled === true },
       HS100: { enabled: settings.admitCardControls?.HS100?.enabled === true },
     },
-    attendanceSheetControls: {
-      MB: { enabled: settings.attendanceSheetControls?.MB?.enabled !== false },
-    },
     registrationControls: {
       MB: { enabled: settings.registrationControls?.MB?.enabled !== false, message: settings.registrationControls?.MB?.message || "" },
       HS100: { enabled: settings.registrationControls?.HS100?.enabled !== false, message: settings.registrationControls?.HS100?.message || "" },
@@ -96,14 +93,6 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
       const enabled = req.body.admitCardControls[code]?.enabled;
       if (typeof enabled !== "boolean") throw new ApiError(400, `${code} admit-card status must be true or false`);
       updates[`admitCardControls.${code}.enabled`] = enabled;
-    }
-  }
-  if (req.body.attendanceSheetControls !== undefined) {
-    if (!req.body.attendanceSheetControls || typeof req.body.attendanceSheetControls !== "object" || Array.isArray(req.body.attendanceSheetControls)) throw new ApiError(400, "Attendance-sheet controls must be an object");
-    if (Object.prototype.hasOwnProperty.call(req.body.attendanceSheetControls, "MB")) {
-      const enabled = req.body.attendanceSheetControls.MB?.enabled;
-      if (typeof enabled !== "boolean") throw new ApiError(400, "MB attendance-sheet status must be true or false");
-      updates["attendanceSheetControls.MB.enabled"] = enabled;
     }
   }
   if (req.body.dashboardAdmitCardControls !== undefined) {
