@@ -10,11 +10,15 @@ import {
   initiateRoomNumberAllocation,
   listHs100AttendanceDistricts,
   listHs100AttendanceCenters,
+  listHs100AttendanceRooms,
   downloadHs100AttendanceSheets,
+  downloadHs100AttendanceRoom,
   downloadHs100AttendanceTemplate,
   listMbAttendanceDistricts,
   listMbAttendanceCenters,
+  listMbAttendanceRooms,
   downloadMbAttendanceSheets,
+  downloadMbAttendanceRoom,
   downloadMbAttendanceTemplate,
 } from "../../controllers/portal/roomAllocation.controllers.js";
 
@@ -26,13 +30,17 @@ router.get("/download", downloadAttendanceSheetDlc);
 // HS100 attendance sheets are available to authenticated school staff.
 router.get("/hs100/districts", listHs100AttendanceDistricts);
 router.get("/hs100/centers", listHs100AttendanceCenters);
+router.get("/hs100/rooms", listHs100AttendanceRooms);
 router.get("/hs100/download", downloadHs100AttendanceSheets);
+router.get("/hs100/room-download", downloadHs100AttendanceRoom);
 router.get("/hs100/template", downloadHs100AttendanceTemplate);
 
 // Mission Buniyaad Level 1 attendance sheets mirror the HS100 workflow.
 router.get("/mb/districts", listMbAttendanceDistricts);
 router.get("/mb/centers", listMbAttendanceCenters);
+router.get("/mb/rooms", listMbAttendanceRooms);
 router.get("/mb/download", downloadMbAttendanceSheets);
+router.get("/mb/room-download", downloadMbAttendanceRoom);
 router.get("/mb/template", downloadMbAttendanceTemplate);
 
 // Room allocation is an administrator-only operation.

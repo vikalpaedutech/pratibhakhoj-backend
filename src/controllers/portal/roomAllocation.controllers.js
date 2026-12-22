@@ -225,6 +225,25 @@ export const listMbAttendanceDistricts = asyncHandler(listAttendanceDistrictsFor
 export const listHs100AttendanceCenters = asyncHandler((req, res) => listAttendanceCentersForExam(req, res, "HS100"));
 export const listMbAttendanceCenters = asyncHandler((req, res) => listAttendanceCentersForExam(req, res, "MB"));
 
+const listAttendanceRoomsForExam = async (req, res, examType) => {
+  const { districtId, centerId } = req.query;
+  if (!districtId || !centerId) throw new ApiError(400, "District and examination center are required.");
+  if (!mongoose.isValidObjectId(districtId) || !mongoose.isValidObjectId(centerId)) {
+    throw new ApiError(400, "Invalid district or examination center selected. Please refresh and select again.");
+  }
+  const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true, examType }).select("_id").lean();
+  if (!center) throw new ApiError(404, "Examination center not found or inactive.");
+  const rooms = await RoomNumber.aggregate([
+    { $match: { examinationCenterId: center._id, examType, examinationLevel: EXAM_LEVEL } },
+    { $group: { _id: "$roomNumber", studentCount: { $sum: 1 } } },
+    { $sort: { _id: 1 } },
+    { $project: { _id: 0, roomNumber: "$_id", studentCount: 1 } },
+  ]);
+  res.json({ success: true, data: rooms });
+};
+export const listHs100AttendanceRooms = asyncHandler((req, res) => listAttendanceRoomsForExam(req, res, "HS100"));
+export const listMbAttendanceRooms = asyncHandler((req, res) => listAttendanceRoomsForExam(req, res, "MB"));
+
 
 const makeBlankAttendanceTemplate = async ({ center, district, block }) => new Promise((resolve, reject) => {
   const isMb = center.examType === "MB";
@@ -321,10 +340,14 @@ export const downloadHs100AttendanceTemplate = asyncHandler((req, res) => downlo
 export const downloadMbAttendanceTemplate = asyncHandler((req, res) => downloadAttendanceTemplateForExam(req, res, "MB"));
 
 const downloadAttendanceSheetsForExam = async (req, res, examType) => {
-  const { districtId, centerId } = req.query;
+  const { districtId, centerId, roomNumber: requestedRoomNumber } = req.query;
   if (!districtId || !centerId) throw new ApiError(400, "District and examination center are required.");
   if (!mongoose.isValidObjectId(districtId) || !mongoose.isValidObjectId(centerId)) {
     throw new ApiError(400, "Invalid district or examination center selected. Please refresh and select again.");
+  }
+  const roomNumber = requestedRoomNumber === undefined || requestedRoomNumber === "" ? null : Number(requestedRoomNumber);
+  if (roomNumber !== null && (!Number.isInteger(roomNumber) || roomNumber < 1)) {
+    throw new ApiError(400, "Please select a valid room number.");
   }
 
   const center = await ExaminationCenter.findOne({ _id: centerId, districtId, isActive: true, examType }).lean();
@@ -333,7 +356,12 @@ const downloadAttendanceSheetsForExam = async (req, res, examType) => {
   const [district, block, assignments] = await Promise.all([
     District.findById(center.districtId).select("districtName districtId").lean(),
     Block.findById(center.blockId).select("blockName blockId").lean(),
-    RoomNumber.find({ examinationCenterId: center._id, examType, examinationLevel: EXAM_LEVEL })
+    RoomNumber.find({
+      examinationCenterId: center._id,
+      examType,
+      examinationLevel: EXAM_LEVEL,
+      ...(roomNumber !== null ? { roomNumber } : {}),
+    })
       .populate({ path: "admitCardId", select: "l1RollNumber" })
       .populate({ path: "studentId", select: "studentSrn name fatherName schoolDistrictId schoolNameManual blockDistrictId" })
       .sort({ roomNumber: 1, createdAt: 1 }).lean(),
@@ -372,6 +400,26 @@ const downloadAttendanceSheetsForExam = async (req, res, examType) => {
 
   const safeCenterName = String(center.examinationCenter || "center")
     .trim().replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "center";
+
+  // Room-wise requests generate and return one PDF directly, avoiding ZIP creation
+  // and processing assignments for unrelated rooms.
+  if (roomNumber !== null) {
+    const rows = grouped.get(String(roomNumber));
+    if (!rows?.length) throw new ApiError(404, `No valid attendance allocation found for Room ${roomNumber}.`);
+    rows.sort((a, b) => String(a.admitCard?.l1RollNumber || "").localeCompare(String(b.admitCard?.l1RollNumber || ""), undefined, { numeric: true }));
+    try {
+      const pdf = await makeRoomPdf({ center, district, block, roomNumber, rows });
+      if (!Buffer.isBuffer(pdf) || pdf.length === 0) throw new Error("Generated PDF is empty.");
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${examType}-${safeCenterName}-Room-${roomNumber}.pdf"`);
+      res.setHeader("Content-Length", pdf.length);
+      return res.send(pdf);
+    } catch (error) {
+      console.error(`[Attendance PDF] Failed for ${examType}, center ${centerId}, room ${roomNumber}:`, error);
+      throw new ApiError(500, `Unable to generate attendance PDF for Room ${roomNumber}. Please retry.`);
+    }
+  }
+
   const files = [];
 
   for (const [roomNumber, rows] of grouped) {
@@ -404,3 +452,5 @@ const downloadAttendanceSheetsForExam = async (req, res, examType) => {
 };
 export const downloadHs100AttendanceSheets = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "HS100"));
 export const downloadMbAttendanceSheets = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "MB"));
+export const downloadHs100AttendanceRoom = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "HS100"));
+export const downloadMbAttendanceRoom = asyncHandler((req, res) => downloadAttendanceSheetsForExam(req, res, "MB"));
