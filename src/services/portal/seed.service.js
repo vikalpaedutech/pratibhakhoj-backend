@@ -118,6 +118,13 @@ export const seedPermissions = async () => {
       description: "Allows authorised users to view and export the center-wise allocation report with capacity differences and filters.",
       isActive: true,
     },
+    {
+      code: "DIGITAL_ATTENDANCE",
+      name: "Digital Attendance",
+      module: "Examination Management",
+      description: "Allows authorised users to view, update and export the attendance and paper codes of students whose admit card has been generated.",
+      isActive: true,
+    },
     ...[
       ["OFFICIAL_HOME", "Official Dashboard", "Dashboard", "Show the official home dashboard."],
       ["OFFICIAL_MB_REGISTRATIONS", "Mission Buniyaad Registrations", "Registration", "Access Mission Buniyaad registration."],
