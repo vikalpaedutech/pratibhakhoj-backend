@@ -122,6 +122,8 @@ const buildAuthorityLetter = async (record) => {
 
   const fields = [
     ["Name:", record.name],
+    ["Father Name:", record.father],
+    ["Aadhar Card Number:", record.aadhar],
     ["Designation:", record.designation],
     ["Examination Centre:", record.examCenter],
     ["District:", record.district],
