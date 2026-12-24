@@ -31,6 +31,12 @@ export const assertRegistrationOpen = async (examType) => {
   }
 };
 
+// Draft text of a switched-off notice is never sent to the public.
+const publicNotice = (notice) => {
+  const enabled = notice?.enabled === true && Boolean(notice.message);
+  return { enabled, title: enabled ? notice.title || "" : "", message: enabled ? notice.message : "" };
+};
+
 export const publicExamSettings = asyncHandler(async (_req, res) => {
   const settings = await readExamSettings();
   res.json(new ApiResponse(200, {
@@ -52,6 +58,15 @@ export const publicExamSettings = asyncHandler(async (_req, res) => {
     registrationControls: {
       MB: { enabled: settings.registrationControls?.MB?.enabled !== false, message: settings.registrationControls?.MB?.message || "" },
       HS100: { enabled: settings.registrationControls?.HS100?.enabled !== false, message: settings.registrationControls?.HS100?.message || "" },
+    },
+    registrationStatusControls: {
+      MB: { enabled: settings.registrationStatusControls?.MB?.enabled === true },
+      HS100: { enabled: settings.registrationStatusControls?.HS100?.enabled === true },
+    },
+    noticeControls: {
+      COMMON: publicNotice(settings.noticeControls?.COMMON),
+      MB: publicNotice(settings.noticeControls?.MB),
+      HS100: publicNotice(settings.noticeControls?.HS100),
     },
     helplines: (settings.helplines || []).slice().sort((a, b) => a.order - b.order).map(({ label, number, order }) => ({ label, number, order })),
   }, "Exam settings fetched"));
@@ -121,6 +136,31 @@ export const updateExamSettings = asyncHandler(async (req, res) => {
       if (message.length > 1000) throw new ApiError(400, `${code} message must be 1000 characters or fewer`);
       updates[`registrationControls.${code}.enabled`] = item.enabled;
       updates[`registrationControls.${code}.message`] = message;
+    }
+  }
+  if (req.body.registrationStatusControls !== undefined) {
+    if (!req.body.registrationStatusControls || typeof req.body.registrationStatusControls !== "object" || Array.isArray(req.body.registrationStatusControls)) throw new ApiError(400, "Registration status controls must be an object");
+    for (const code of ["MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.registrationStatusControls, code)) continue;
+      const enabled = req.body.registrationStatusControls[code]?.enabled;
+      if (typeof enabled !== "boolean") throw new ApiError(400, `${code} registration status card must be true or false`);
+      updates[`registrationStatusControls.${code}.enabled`] = enabled;
+    }
+  }
+  if (req.body.noticeControls !== undefined) {
+    if (!req.body.noticeControls || typeof req.body.noticeControls !== "object" || Array.isArray(req.body.noticeControls)) throw new ApiError(400, "Notice controls must be an object");
+    for (const code of ["COMMON", "MB", "HS100"]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body.noticeControls, code)) continue;
+      const item = req.body.noticeControls[code] || {};
+      if (typeof item.enabled !== "boolean") throw new ApiError(400, `${code} notice status must be true or false`);
+      const title = String(item.title || "").trim();
+      const message = String(item.message || "").trim();
+      if (item.enabled && !message) throw new ApiError(400, `Type the ${code} notice before turning it on`);
+      if (title.length > 150) throw new ApiError(400, `${code} notice heading must be 150 characters or fewer`);
+      if (message.length > 2000) throw new ApiError(400, `${code} notice must be 2000 characters or fewer`);
+      updates[`noticeControls.${code}.enabled`] = item.enabled;
+      updates[`noticeControls.${code}.title`] = title;
+      updates[`noticeControls.${code}.message`] = message;
     }
   }
   if (req.body.landingMessage !== undefined) {

@@ -36,6 +36,18 @@ const schema = new Schema({
     MB: { enabled: { type: Boolean, default: true } },
     HS100: { enabled: { type: Boolean, default: true } },
   },
+  // Landing-page card that links to the registration status / acknowledgement slip page.
+  registrationStatusControls: {
+    MB: { enabled: { type: Boolean, default: false } },
+    HS100: { enabled: { type: Boolean, default: false } },
+  },
+  // Free-text notice typed by the admin and shown on the landing page.
+  // COMMON is not tied to any exam.
+  noticeControls: {
+    COMMON: { enabled: { type: Boolean, default: false }, title: { type: String, trim: true, default: "" }, message: { type: String, trim: true, default: "" } },
+    MB: { enabled: { type: Boolean, default: false }, title: { type: String, trim: true, default: "" }, message: { type: String, trim: true, default: "" } },
+    HS100: { enabled: { type: Boolean, default: false }, title: { type: String, trim: true, default: "" }, message: { type: String, trim: true, default: "" } },
+  },
   registrationControls: {
     MB: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
     HS100: { enabled: { type: Boolean, default: true }, message: { type: String, trim: true, default: "" } },
